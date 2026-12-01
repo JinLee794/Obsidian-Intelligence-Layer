@@ -81,7 +81,7 @@ export function lockPath(vaultPath: string, job: IndexJob, env = process.env): s
   return join(lockDirectory(env), `${digest}-${job}.lock`);
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
   try {

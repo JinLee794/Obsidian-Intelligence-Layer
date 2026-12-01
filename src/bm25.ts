@@ -95,19 +95,66 @@ interface Bm25Doc {
   length: number;
   /** Normalised title terms, for exact-match detection. */
   titleKey: string;
-  /** Terms this document contributes to, so removal costs O(its own terms). */
-  terms: string[];
+  /** Vocabulary ids this document contributes to, so removal costs O(its own terms). */
+  terms: Uint32Array;
   /** Normalised frontmatter values this document registered. */
   exactKeys: string[];
 }
 
+interface ExactEntry {
+  doc: number;
+  key: string;
+  value: string;
+}
+
+const NO_DOCS = new Uint32Array(0);
+const NO_FREQS = new Float32Array(0);
+
+/** Above this many distinct query terms, matched terms are tracked in sets rather than a bitmask. */
+const MASK_TERM_LIMIT = 31;
+
+/**
+ * Copy a term into its own string.
+ *
+ * `tokenize` splits a lowercased copy of the whole note, and V8 represents a
+ * long substring as a slice that keeps its parent alive. A vocabulary key that
+ * is a slice would pin that note's text for as long as the index lives.
+ */
+function ownString(term: string): string {
+  return (" " + term).slice(1);
+}
+
+/**
+ * Posting lists are packed into typed arrays rather than a `Map` per term.
+ * At a few thousand notes the Map-of-Maps layout held roughly 2x the heap of
+ * the data it stored, and every parallel session paid it again.
+ *
+ * Frequencies are sums of the field weights, which are all multiples of 0.5,
+ * so `Float32Array` stores them exactly and scores match the old layout bit
+ * for bit.
+ */
 class Bm25Index {
-  /** path → document */
-  private docs = new Map<string, Bm25Doc>();
-  /** term → (path → weighted term frequency) */
-  private postings = new Map<string, Map<string, number>>();
+  /** Documents by integer id. Freed ids are reused. */
+  private docs: Array<Bm25Doc | null> = [];
+  private docIds = new Map<string, number>();
+  private freeDocIds: number[] = [];
+  private liveDocs = 0;
+
+  /**
+   * term → vocabulary id. Its iteration order is the vocabulary order prefix
+   * expansion scans, so a term that empties is deleted and re-appended later,
+   * exactly as the earlier per-term Map behaved.
+   */
+  private termIds = new Map<string, number>();
+  private vocab: string[] = [];
+  private freeTermIds: number[] = [];
+  private postingDocs: Uint32Array[] = [];
+  private postingFreqs: Float32Array[] = [];
+  /** Growable postings used only during the initial build, then sealed. */
+  private staging: { docs: number[][]; freqs: number[][] } | null = null;
+
   /** normalised whole frontmatter value → the notes and keys carrying it */
-  private exactValues = new Map<string, Array<{ path: string; key: string; value: string }>>();
+  private exactValues = new Map<string, ExactEntry[]>();
   private totalLength = 0;
 
   /**
@@ -119,14 +166,21 @@ class Bm25Index {
     graph: GraphIndex,
     private readonly include: (node: GraphNode) => boolean = () => true,
   ) {
+    this.staging = { docs: [], freqs: [] };
     for (const ref of graph.getNotesByFolder("")) {
       const node = graph.getNode(ref.path);
       if (node && this.include(node)) this.addNote(node);
     }
+    const { docs, freqs } = this.staging;
+    for (let id = 0; id < docs.length; id++) {
+      this.postingDocs[id] = Uint32Array.from(docs[id]);
+      this.postingFreqs[id] = Float32Array.from(freqs[id]);
+    }
+    this.staging = null;
   }
 
   private get avgLength(): number {
-    return this.docs.size > 0 ? this.totalLength / this.docs.size : 1;
+    return this.liveDocs > 0 ? this.totalLength / this.liveDocs : 1;
   }
 
   private addNote(node: GraphNode): void {
@@ -155,57 +209,117 @@ class Bm25Index {
 
     if (termFreqs.size === 0) return;
 
+    const docId = this.freeDocIds.pop() ?? this.docs.length;
+
     for (const pending of pendingExact) {
       const bucket = this.exactValues.get(pending.normalized) ?? [];
-      bucket.push({ path: node.path, key: pending.key, value: pending.value });
+      bucket.push({ doc: docId, key: pending.key, value: pending.value });
       this.exactValues.set(pending.normalized, bucket);
     }
 
     let length = 0;
+    const terms = new Uint32Array(termFreqs.size);
+    let i = 0;
     for (const [term, freq] of termFreqs) {
       length += freq;
-      let posting = this.postings.get(term);
-      if (!posting) {
-        posting = new Map();
-        this.postings.set(term, posting);
-      }
-      posting.set(node.path, freq);
+      let termId = this.termIds.get(term);
+      if (termId === undefined) termId = this.addTerm(term);
+      this.appendPosting(termId, docId, freq);
+      terms[i++] = termId;
     }
 
-    this.docs.set(node.path, {
+    this.docs[docId] = {
       path: node.path,
       title: node.title,
       length,
       titleKey: tokenize(node.title).join(" "),
-      terms: [...termFreqs.keys()],
+      terms,
       exactKeys: pendingExact.map((p) => p.normalized),
-    });
+    };
+    this.docIds.set(node.path, docId);
+    this.liveDocs++;
     this.totalLength += length;
   }
 
+  private addTerm(term: string): number {
+    const termId = this.freeTermIds.pop() ?? this.vocab.length;
+    const own = ownString(term);
+    this.termIds.set(own, termId);
+    this.vocab[termId] = own;
+    if (this.staging) {
+      this.staging.docs[termId] = [];
+      this.staging.freqs[termId] = [];
+    } else {
+      this.postingDocs[termId] = NO_DOCS;
+      this.postingFreqs[termId] = NO_FREQS;
+    }
+    return termId;
+  }
+
+  private appendPosting(termId: number, docId: number, freq: number): void {
+    if (this.staging) {
+      this.staging.docs[termId].push(docId);
+      this.staging.freqs[termId].push(freq);
+      return;
+    }
+    // Copy-on-write: one note edit touches each of its own terms once, so the
+    // O(df) copy is far cheaper than keeping slack in every posting list.
+    const docs = this.postingDocs[termId];
+    const freqs = this.postingFreqs[termId];
+    const nextDocs = new Uint32Array(docs.length + 1);
+    const nextFreqs = new Float32Array(freqs.length + 1);
+    nextDocs.set(docs);
+    nextFreqs.set(freqs);
+    nextDocs[docs.length] = docId;
+    nextFreqs[freqs.length] = freq;
+    this.postingDocs[termId] = nextDocs;
+    this.postingFreqs[termId] = nextFreqs;
+  }
+
   private removeNote(path: string): void {
-    const doc = this.docs.get(path);
+    const docId = this.docIds.get(path);
+    if (docId === undefined) return;
+    const doc = this.docs[docId];
     if (!doc) return;
 
-    for (const term of doc.terms) {
-      const posting = this.postings.get(term);
-      if (!posting) continue;
-      posting.delete(path);
-      // Dropping empty posting lists keeps the vocabulary honest, which matters
-      // because prefix expansion scans every term still in it.
-      if (posting.size === 0) this.postings.delete(term);
+    for (const termId of doc.terms) {
+      const docs = this.postingDocs[termId];
+      const at = docs.indexOf(docId);
+      if (at < 0) continue;
+      if (docs.length === 1) {
+        // Dropping empty posting lists keeps the vocabulary honest, which
+        // matters because prefix expansion scans every term still in it.
+        this.termIds.delete(this.vocab[termId]);
+        this.vocab[termId] = "";
+        this.postingDocs[termId] = NO_DOCS;
+        this.postingFreqs[termId] = NO_FREQS;
+        this.freeTermIds.push(termId);
+        continue;
+      }
+      const freqs = this.postingFreqs[termId];
+      const nextDocs = new Uint32Array(docs.length - 1);
+      const nextFreqs = new Float32Array(freqs.length - 1);
+      nextDocs.set(docs.subarray(0, at));
+      nextDocs.set(docs.subarray(at + 1), at);
+      nextFreqs.set(freqs.subarray(0, at));
+      nextFreqs.set(freqs.subarray(at + 1), at);
+      this.postingDocs[termId] = nextDocs;
+      this.postingFreqs[termId] = nextFreqs;
     }
 
     for (const normalized of doc.exactKeys) {
       const bucket = this.exactValues.get(normalized);
       if (!bucket) continue;
-      const kept = bucket.filter((entry) => entry.path !== path);
+      const kept = bucket.filter((entry) => entry.doc !== docId);
       if (kept.length > 0) this.exactValues.set(normalized, kept);
       else this.exactValues.delete(normalized);
     }
 
     this.totalLength -= doc.length;
-    this.docs.delete(path);
+    this.docs[docId] = null;
+    this.docIds.delete(path);
+    this.freeDocIds.push(docId);
+    this.liveDocs--;
   }
 
   /** Bring one note in line with the graph, whether it was edited or deleted. */
@@ -218,7 +332,7 @@ class Bm25Index {
   }
 
   get size(): number {
-    return this.docs.size;
+    return this.liveDocs;
   }
 
   /**
@@ -226,14 +340,15 @@ class Bm25Index {
    * a partial word ("custom") still retrieves the notes a substring search
    * would have found ("customer").
    */
-  private expand(term: string): Array<{ term: string; weight: number }> {
-    if (this.postings.has(term)) return [{ term, weight: 1 }];
+  private expand(term: string): Array<{ termId: number; weight: number }> {
+    const termId = this.termIds.get(term);
+    if (termId !== undefined) return [{ termId, weight: 1 }];
     if (term.length < 3) return [];
 
-    const matches: Array<{ term: string; weight: number }> = [];
-    for (const candidate of this.postings.keys()) {
+    const matches: Array<{ termId: number; weight: number }> = [];
+    for (const [candidate, candidateId] of this.termIds) {
       if (candidate.startsWith(term)) {
-        matches.push({ term: candidate, weight: PREFIX_PENALTY });
+        matches.push({ termId: candidateId, weight: PREFIX_PENALTY });
         if (matches.length >= MAX_PREFIX_EXPANSIONS) break;
       }
     }
@@ -253,7 +368,7 @@ class Bm25Index {
 
     const hits: ExactFieldHit[] = [];
     for (const entry of this.exactValues.get(normalized) ?? []) {
-      const doc = this.docs.get(entry.path);
+      const doc = this.docs[entry.doc];
       if (!doc || (accept && !accept(doc.path))) continue;
       hits.push({ path: doc.path, title: doc.title, key: entry.key, value: entry.value });
     }
@@ -262,38 +377,49 @@ class Bm25Index {
 
   search(query: string, limit: number, accept?: (path: string) => boolean): Bm25Hit[] {
     const queryTerms = tokenize(query);
-    if (queryTerms.length === 0 || this.docs.size === 0) return [];
+    if (queryTerms.length === 0 || this.liveDocs === 0) return [];
 
-    const scores = new Map<string, number>();
-    const matched = new Map<string, Set<string>>();
-    const totalDocs = this.docs.size;
+    const scores = new Map<number, number>();
+    const uniqueTerms = [...new Set(queryTerms)];
+    const useMask = uniqueTerms.length <= MASK_TERM_LIMIT;
+    const masks = new Map<number, number>();
+    const matchedSets = new Map<number, Set<string>>();
+    const totalDocs = this.liveDocs;
     const avgLength = this.avgLength;
 
     for (const queryTerm of queryTerms) {
-      for (const { term, weight } of this.expand(queryTerm)) {
-        const posting = this.postings.get(term);
-        if (!posting) continue;
+      const bit = useMask ? 1 << uniqueTerms.indexOf(queryTerm) : 0;
+      for (const { termId, weight } of this.expand(queryTerm)) {
+        const docs = this.postingDocs[termId];
+        const freqs = this.postingFreqs[termId];
 
         // Probabilistic IDF, smoothed so a term present in most documents
         // contributes a small positive weight rather than a negative one.
-        const df = posting.size;
+        const df = docs.length;
+        if (df === 0) continue;
         const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
 
-        for (const [path, termFreq] of posting) {
-          const doc = this.docs.get(path);
+        for (let k = 0; k < df; k++) {
+          const docId = docs[k];
+          const doc = this.docs[docId];
           if (!doc) continue;
+          const termFreq = freqs[k];
           const norm = 1 - B + B * (doc.length / avgLength);
           const contribution =
             weight * idf * ((termFreq * (K1 + 1)) / (termFreq + K1 * norm));
 
-          scores.set(path, (scores.get(path) ?? 0) + contribution);
+          scores.set(docId, (scores.get(docId) ?? 0) + contribution);
 
-          let terms = matched.get(path);
-          if (!terms) {
-            terms = new Set();
-            matched.set(path, terms);
+          if (useMask) {
+            masks.set(docId, (masks.get(docId) ?? 0) | bit);
+          } else {
+            let terms = matchedSets.get(docId);
+            if (!terms) {
+              terms = new Set();
+              matchedSets.set(docId, terms);
+            }
+            terms.add(queryTerm);
           }
-          terms.add(queryTerm);
         }
       }
     }
@@ -301,19 +427,27 @@ class Bm25Index {
     const hits: Bm25Hit[] = [];
     const queryKey = queryTerms.join(" ");
 
-    for (const [path, score] of scores) {
-      const doc = this.docs.get(path);
+    for (const [docId, score] of scores) {
+      const doc = this.docs[docId];
       if (!doc || (accept && !accept(doc.path))) continue;
 
       let boost = 1;
       if (doc.titleKey === queryKey) boost = EXACT_TITLE_BOOST;
       else if (doc.titleKey.startsWith(`${queryKey} `)) boost = PREFIX_TITLE_BOOST;
 
+      let matchedTerms: string[];
+      if (useMask) {
+        const mask = masks.get(docId) ?? 0;
+        matchedTerms = uniqueTerms.filter((_, i) => (mask & (1 << i)) !== 0);
+      } else {
+        matchedTerms = [...(matchedSets.get(docId) ?? [])];
+      }
+
       hits.push({
         path: doc.path,
         title: doc.title,
         score: score * boost,
-        matchedTerms: [...(matched.get(path) ?? [])],
+        matchedTerms,
       });
     }
 

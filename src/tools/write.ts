@@ -22,7 +22,7 @@ import {
 import { validateVaultPath, validationError } from "../validation.js";
 import { securePath, noteExists, readNote } from "../vault.js";
 import { appendToSection, executeWrite, logWrite, replaceSection } from "../gate.js";
-import { invalidateSearchIndex } from "../search.js";
+import { NoteLockTimeoutError, withNoteLock } from "../note-lock.js";
 
 /**
  * Register all Write tools on the MCP server.
@@ -43,6 +43,10 @@ export function registerWriteTools(
    * immediately visible to graph traversal, frontmatter lookups and search.
    * The resulting mtime is recorded so the watcher can drop its own echo
    * instead of re-indexing the same state a second time.
+   *
+   * The search indexes are not dropped here: they patch themselves from
+   * `graph.changesSince()` on the next query, so a burst of writes costs one
+   * patch rather than a full rebuild per write.
    */
   const syncIndexes = async (path: string): Promise<void> => {
     cache.invalidateNote(path);
@@ -52,7 +56,6 @@ export function registerWriteTools(
     } catch {
       // A failed re-index must never fail an otherwise successful write.
     }
-    invalidateSearchIndex();
   };
 
   // ── atomic_append ─────────────────────────────────────────────────────
@@ -98,7 +101,7 @@ export function registerWriteTools(
       }
 
       try {
-        return await withWriteLock(path, async () => {
+        return await withWriteLock(vaultPath, path, async () => {
           const before = await getMtime(vaultPath, path);
           if (!mtimeMatches(before, expected_mtime)) {
             return errorResponse(
@@ -194,7 +197,7 @@ export function registerWriteTools(
       }
 
       try {
-        return await withWriteLock(path, async () => {
+        return await withWriteLock(vaultPath, path, async () => {
           const before = await getMtime(vaultPath, path);
           if (!mtimeMatches(before, expected_mtime)) {
             return errorResponse(
@@ -289,7 +292,7 @@ export function registerWriteTools(
       }
 
       try {
-        return await withWriteLock(path, async () => {
+        return await withWriteLock(vaultPath, path, async () => {
           const before = await getMtime(vaultPath, path);
           if (!mtimeMatches(before, expected_mtime)) {
             return errorResponse(
@@ -390,7 +393,7 @@ export function registerWriteTools(
       }
 
       try {
-        return await withWriteLock(path, async () => {
+        return await withWriteLock(vaultPath, path, async () => {
           const exists = await noteExists(vaultPath, path);
           if (exists) {
             return errorResponse(
@@ -530,7 +533,18 @@ function mtimeMatches(current: number, expected: number): boolean {
 
 const writeLocks = new Map<string, Promise<void>>();
 
-async function withWriteLock<T>(path: string, work: () => Promise<T>): Promise<T> {
+type ToolResponse = ReturnType<typeof jsonResponse>;
+
+/**
+ * Serialize writes to one note: in-process through a promise queue, and across
+ * OIL processes through a per-note lease. Writes to different notes never wait
+ * on each other.
+ */
+async function withWriteLock<T>(
+  vaultPath: string,
+  path: string,
+  work: () => Promise<T>,
+): Promise<T | ToolResponse> {
   const key = path.replace(/\\/g, "/");
   const prior = writeLocks.get(key) ?? Promise.resolve();
 
@@ -544,7 +558,20 @@ async function withWriteLock<T>(path: string, work: () => Promise<T>): Promise<T
   await prior;
 
   try {
-    return await work();
+    return await withNoteLock(securePath(vaultPath, path), work);
+  } catch (err) {
+    if (!(err instanceof NoteLockTimeoutError)) throw err;
+    return errorResponse(
+      "CONFLICT",
+      err.message,
+      { path, holder: err.holder, waited_ms: err.waitedMs },
+      {
+        retryable: true,
+        suggested_tools: ["get_note_metadata"],
+        next_step:
+          "Another session is writing this note. Call get_note_metadata for the latest mtime_ms, re-read the note if needed, then retry.",
+      },
+    );
   } finally {
     release?.();
     if (writeLocks.get(key) === queued) {

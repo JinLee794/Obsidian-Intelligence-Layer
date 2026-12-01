@@ -569,6 +569,28 @@ describe("GraphIndex — persistence", () => {
     const loaded = await graph.loadFromDisk("_nonexistent.json");
     expect(loaded).toBe(false);
   });
+
+  it("never overwrites the persisted index while unloaded, and loads it back", async () => {
+    const graph = new GraphIndex(vaultRoot);
+    await graph.build();
+    await graph.saveToDisk("_oil-graph-unload.json");
+    const count = graph.nodeCount;
+    const before = graph.version;
+
+    graph.unload();
+    expect(graph.unloaded).toBe(true);
+    expect(graph.nodeCount).toBe(0);
+    expect(graph.version).toBeGreaterThan(before);
+    // An emptied graph written out would cost every session a full rebuild.
+    await graph.saveToDisk("_oil-graph-unload.json");
+    expect(await graph.flush("_oil-graph-unload.json")).toBe(false);
+
+    expect(await graph.loadFromDisk("_oil-graph-unload.json")).toBe(true);
+    expect(graph.unloaded).toBe(false);
+    expect(graph.nodeCount).toBe(count);
+
+    await unlink(join(vaultRoot, "_oil-graph-unload.json"));
+  });
 });
 
 describe("GraphIndex — incremental startup", () => {

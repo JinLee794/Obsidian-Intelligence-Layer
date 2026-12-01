@@ -600,6 +600,8 @@ export function startArchiveScheduler(
   config: OilConfig,
   cache?: SessionCache,
   onRun: (result: ArchiveRunResult) => void = () => {},
+  /** Wraps each run, so the caller can tell when one is in flight. */
+  track: (run: () => Promise<void>) => Promise<void> = (run) => run(),
 ): () => void {
   const archive = config.archive;
   if (!archive.enabled || archive.run === "manual" || archive.rules.length === 0) {
@@ -607,7 +609,9 @@ export function startArchiveScheduler(
   }
 
   let running = false;
-  const runOnce = async (reason: string, due?: () => Promise<boolean>): Promise<void> => {
+  const runOnce = (reason: string, due?: () => Promise<boolean>): Promise<void> =>
+    running ? Promise.resolve() : track(() => runUntracked(reason, due));
+  const runUntracked = async (reason: string, due?: () => Promise<boolean>): Promise<void> => {
     if (running) return;
     running = true;
     // Every session runs this scheduler. Without a per-vault lease, parallel

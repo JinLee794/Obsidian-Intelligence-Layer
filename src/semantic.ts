@@ -567,6 +567,25 @@ export class SemanticIndex {
     }
   }
 
+  /** True while a refresh is running. */
+  get busy(): boolean {
+    return this.refreshing !== null;
+  }
+
+  /**
+   * Drop in-memory vectors so an idle session stops holding them.
+   *
+   * The sidecar is untouched; `load()` reads it back on the next use.
+   */
+  unload(): void {
+    this.stop();
+    this.vectors.clear();
+    this.queryCache.clear();
+    this.indexedVersion = -1;
+    this.sidecarMtimeMs = 0;
+    if (this.state !== "disabled") this.state = "cold";
+  }
+
   // ── Ollama transport ────────────────────────────────────────────────────
 
   private async post(path: string, body: unknown, timeoutMs?: number): Promise<Response> {
@@ -645,6 +664,9 @@ export class SemanticIndex {
    */
   async refresh(graph: GraphIndex): Promise<void> {
     if (this.state === "disabled") return;
+    // An unloaded graph lists no notes, so every vector would read as orphaned
+    // and the next save would empty the sidecar for every session.
+    if (graph.unloaded) return;
     if (this.refreshing) return this.refreshing;
 
     this.refreshing = this.runRefresh(graph).finally(() => {
@@ -866,7 +888,7 @@ export class SemanticIndex {
    * events re-embed on the next search with no wiring at the call sites.
    */
   ensureFresh(graph: GraphIndex): void {
-    if (this.state === "disabled" || this.refreshing) return;
+    if (this.state === "disabled" || this.refreshing || graph.unloaded) return;
     if (this.indexedVersion === graph.version) return;
     void this.refresh(graph).catch(() => {});
   }

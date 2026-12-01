@@ -4,12 +4,41 @@
  */
 
 import { watch, type FSWatcher } from "chokidar";
-import { relative, join } from "node:path";
-import { stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { relative, join, resolve, isAbsolute } from "node:path";
+import { readdir, stat } from "node:fs/promises";
 import { isAllowedFile } from "./vault.js";
 import { normalizeNotePath, type GraphIndex } from "./graph.js";
 import type { SessionCache } from "./cache.js";
-import { invalidateSearchIndex } from "./search.js";
+
+/**
+ * Raw events one watched directory may raise within a second before its handle
+ * is health-checked. Real bursts stay far below this; a dead handle loops at
+ * tens of thousands per second.
+ */
+const RAW_EVENT_STORM_PER_SEC = 5000;
+/** Minimum gap between health checks of the same directory. */
+const DEAD_WATCH_RECHECK_MS = 2000;
+
+/**
+ * True when a raw event names the watched directory itself.
+ *
+ * Ordinary events carry a name relative to the watched directory. libuv on
+ * Windows reports a watched directory that is being deleted as a `rename` of
+ * its own absolute path, prefixed with `\\?\`.
+ */
+function isSelfEvent(evPath: string, watchedPath: string): boolean {
+  let p = evPath;
+  if (p.startsWith("\\\\?\\UNC\\")) p = `\\\\${p.slice(8)}`;
+  else if (p.startsWith("\\\\?\\")) p = p.slice(4);
+  return isAbsolute(p) && samePath(p, watchedPath);
+}
+
+function samePath(a: string, b: string): boolean {
+  const x = resolve(a);
+  const y = resolve(b);
+  return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
 
 export class VaultWatcher {
   private watcher: FSWatcher | null = null;
@@ -45,6 +74,16 @@ export class VaultWatcher {
   private readonly maxDeferMs = 2000;
   /** Tail of the in-flight flush, so windows apply one after another. */
   private flushChain: Promise<void> = Promise.resolve();
+  /** Flushes currently applying changes to the graph. */
+  private flushing = 0;
+
+  /** Watch handles closed because their directory was deleted underneath them. */
+  private releasedWatches = 0;
+  private lastReleasedWatch: string | null = null;
+  private readonly checkingDirs = new Set<string>();
+  private readonly lastDirCheck = new Map<string, number>();
+  private rawWindowStart = 0;
+  private readonly rawCounts = new Map<string, number>();
 
   constructor(
     vaultPath: string,
@@ -69,7 +108,14 @@ export class VaultWatcher {
       // itself lives under a dotted directory (e.g. `~/MCAPS-IQ/.vault`),
       // silently disabling every graph and cache invalidation. Always decide
       // based on the path *relative to the vault root*.
-      ignored: (fullPath: string) => this.shouldIgnore(fullPath),
+      //
+      // Files that can never be notes are skipped too. chokidar holds a handle
+      // and a stat poller for every file it watches, so a vault full of
+      // attachments cost one OS handle per image for nothing: change events on
+      // them were discarded anyway. Directories and stat-less calls are never
+      // skipped, or whole subtrees would go unwatched.
+      ignored: (fullPath: string, stats?: Stats) =>
+        this.shouldIgnore(fullPath) || (stats?.isFile() === true && !isAllowedFile(fullPath)),
       persistent: true,
       ignoreInitial: true,
       awaitWriteFinish: {
@@ -82,6 +128,7 @@ export class VaultWatcher {
       .on("add", (fullPath) => this.handleChange(fullPath, "add"))
       .on("change", (fullPath) => this.handleChange(fullPath, "change"))
       .on("unlink", (fullPath) => this.handleChange(fullPath, "unlink"))
+      .on("raw", (event, evPath, details) => this.handleRaw(event, evPath, details))
       // chokidar emits `error` for EMFILE, ENOSPC and permission failures —
       // routine on a synced or virus-scanned vault. An EventEmitter with no
       // `error` listener *throws*, so omitting this turns a recoverable watch
@@ -106,6 +153,11 @@ export class VaultWatcher {
     return this.readyPromise;
   }
 
+  /** True when no change is waiting to be applied and none is being applied. */
+  get idle(): boolean {
+    return this.pendingChanges.size === 0 && this.flushing === 0;
+  }
+
   /**
    * Stop watching.
    */
@@ -126,6 +178,8 @@ export class VaultWatcher {
       this.flushDeadline = null;
     }
     this.pendingChanges.clear();
+    this.rawCounts.clear();
+    this.lastDirCheck.clear();
   }
 
   getStatus(): {
@@ -134,6 +188,8 @@ export class VaultWatcher {
     ready: boolean;
     pendingUpdates: number;
     last_error: string | null;
+    released_dead_watches: number;
+    last_released_watch: string | null;
   } {
     return {
       backend: "chokidar",
@@ -141,7 +197,84 @@ export class VaultWatcher {
       ready: this._ready,
       pendingUpdates: this.pendingChanges.size,
       last_error: this.lastError,
+      released_dead_watches: this.releasedWatches,
+      last_released_watch: this.lastReleasedWatch,
     };
+  }
+
+  /**
+   * Spot a watch handle left on a deleted directory.
+   *
+   * On Windows, libuv re-arms a directory watch after reporting its deletion,
+   * and the re-arm fails at once, so a handle on a deleted directory loops at
+   * tens of thousands of events a second and pins a core. chokidar closes it
+   * only once the parent listing drops the name. That never happens when the
+   * vault root itself is deleted. It also never happens when the directory was
+   * deleted with legacy semantics, because the open handle keeps the name in
+   * place as "delete pending". The loop then lasts as long as the process.
+   */
+  private handleRaw(event: string, evPath: string | null | undefined, details: unknown): void {
+    const watchedPath = (details as { watchedPath?: unknown } | null | undefined)?.watchedPath;
+    if (typeof watchedPath !== "string") return;
+
+    if (event === "rename" && evPath && isSelfEvent(evPath, watchedPath)) {
+      void this.checkWatchedDirectory(watchedPath);
+      return;
+    }
+
+    // Backstop for loops that do not carry the self-rename signature.
+    const now = Date.now();
+    if (now - this.rawWindowStart >= 1000) {
+      this.rawWindowStart = now;
+      this.rawCounts.clear();
+    }
+    const count = (this.rawCounts.get(watchedPath) ?? 0) + 1;
+    this.rawCounts.set(watchedPath, count);
+    if (count === RAW_EVENT_STORM_PER_SEC) void this.checkWatchedDirectory(watchedPath);
+  }
+
+  /** Close the watch on a directory only if it can no longer be listed. */
+  private async checkWatchedDirectory(dirPath: string): Promise<void> {
+    if (this.checkingDirs.has(dirPath)) return;
+    const last = this.lastDirCheck.get(dirPath);
+    if (last !== undefined && Date.now() - last < DEAD_WATCH_RECHECK_MS) return;
+
+    this.checkingDirs.add(dirPath);
+    try {
+      // Still listable means a genuine burst, so keep watching it.
+      await readdir(dirPath);
+    } catch (err) {
+      await this.releaseDeadWatch(dirPath, err);
+    } finally {
+      this.checkingDirs.delete(dirPath);
+      this.lastDirCheck.set(dirPath, Date.now());
+    }
+  }
+
+  private async releaseDeadWatch(dirPath: string, err: unknown): Promise<void> {
+    const watcher = this.watcher;
+    if (!watcher) return;
+
+    const code = (err as NodeJS.ErrnoException | null)?.code ?? "unreadable";
+    const rel = normalizeNotePath(relative(this.vaultPath, dirPath)) || ".";
+    this.releasedWatches++;
+    this.lastReleasedWatch = rel;
+
+    if (samePath(dirPath, this.vaultPath)) {
+      await this.stop();
+      this.lastError = `vault root is no longer readable (${code}); file watching stopped`;
+      console.error(`[OIL] File watcher error (${this.lastError}).`);
+      return;
+    }
+
+    // `_closePath` closes the handle without adding the path to chokidar's
+    // ignore list, so a folder recreated under the same name is watched again.
+    const internals = watcher as unknown as { _closePath?: (path: string) => void };
+    if (typeof internals._closePath === "function") internals._closePath(dirPath);
+    else watcher.unwatch(dirPath);
+    console.error(
+      `[OIL] Closed the file watch on deleted folder "${rel}" (${code}) to stop a busy event loop.`,
+    );
   }
 
   /**
@@ -198,10 +331,19 @@ export class VaultWatcher {
    */
   private flushChanges(): Promise<void> {
     this.flushChain = this.flushChain.then(
-      () => this.runFlush(),
-      () => this.runFlush(),
+      () => this.runFlushCounted(),
+      () => this.runFlushCounted(),
     );
     return this.flushChain;
+  }
+
+  private async runFlushCounted(): Promise<void> {
+    this.flushing++;
+    try {
+      await this.runFlush();
+    } finally {
+      this.flushing--;
+    }
   }
 
   private async runFlush(): Promise<void> {
@@ -243,10 +385,8 @@ export class VaultWatcher {
     if (updated.length > 0) {
       await this.graph.updateNotes(updated);
     }
-
-    // Invalidate search index AFTER graph is current,
-    // so rebuilt index reflects the updated node data.
-    invalidateSearchIndex();
+    // Search indexes catch up from graph.changesSince() on their next query,
+    // so a burst of external edits is patched in one pass, not rebuilt.
   }
 
   /**

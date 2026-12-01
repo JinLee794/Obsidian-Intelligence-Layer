@@ -403,6 +403,35 @@ describe("write/read integration", () => {
     });
     expect(section.content).toContain("under the title");
   });
+
+  // Writes no longer drop the search indexes; they must patch in from the
+  // graph's change log instead, so a warm index still sees the new text.
+  it("makes an append searchable through an already-warm index", async () => {
+    const notePath = "Customers/Contoso/Contoso.md";
+    const server = new MockMcpServer();
+    const graph = new GraphIndex(vaultRoot);
+    await graph.build();
+    const cache = new SessionCache();
+    registerRetrieveTools(server as any, vaultRoot, graph, cache, config);
+    registerWriteTools(server as any, vaultRoot, graph, cache, config);
+
+    const search = async (query: string) =>
+      (await server.callToolJson("search_vault", { query, limit: 5 })).results.map(
+        (r: { path: string }) => r.path,
+      );
+    expect(await search("quokkaledger")).not.toContain(notePath);
+
+    const meta = await server.callToolJson("get_note_metadata", { path: notePath });
+    const write = await server.callToolJson("atomic_append", {
+      path: notePath,
+      heading: "Agent Insights",
+      content: "- quokkaledger milestone signed",
+      expected_mtime: meta.mtime_ms,
+    });
+    expect(write.status).toBe("executed");
+
+    expect(await search("quokkaledger")).toContain(notePath);
+  });
 });
 
 describe("write v2 — create_note", () => {

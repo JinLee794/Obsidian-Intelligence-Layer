@@ -201,6 +201,8 @@ export class GraphIndex {
   private _version = 0;
   /** Mutations not yet persisted. Drives save-on-shutdown. */
   private _dirty = false;
+  /** Set by `unload()`; blocks saves until the graph is loaded again. */
+  private _unloaded = false;
 
   /**
    * Recent per-note mutations, so a derived index can refresh only what moved.
@@ -247,11 +249,39 @@ export class GraphIndex {
     return this._dirty;
   }
 
+  /** True after `unload()` until the next `build()` or `loadFromDisk()`. */
+  get unloaded(): boolean {
+    return this._unloaded;
+  }
+
   /** Persist only if there is something to persist. */
   async flush(graphIndexFile: string): Promise<boolean> {
-    if (!this._dirty) return false;
+    if (!this._dirty || this._unloaded) return false;
     await this.saveToDisk(graphIndexFile);
     return true;
+  }
+
+  /**
+   * Drop every in-memory node so an idle session stops holding the vault.
+   *
+   * Callers flush first. Until the next load, saves are refused: an emptied
+   * graph written over `_oil-graph.json` would cost every session a full
+   * rebuild. The version is bumped so derived indexes cannot serve stale hits.
+   */
+  unload(): void {
+    this._version++;
+    this.nodes.clear();
+    this.tagIndex.clear();
+    this.titleIndex.clear();
+    this.aliasIndex.clear();
+    this.rawOutLinks.clear();
+    this.fileMtimes.clear();
+    this.orphanedNames.clear();
+    this.orphanedAliases.clear();
+    this._namesDirty = false;
+    this.resetMutationLog();
+    this._dirty = false;
+    this._unloaded = true;
   }
 
   private recordMutation(path: string): void {
@@ -297,6 +327,7 @@ export class GraphIndex {
    */
   async build(): Promise<void> {
     this._building = true;
+    this._unloaded = false;
     this._version++;
     this.nodes.clear();
     this.tagIndex.clear();
@@ -753,6 +784,10 @@ export class GraphIndex {
    * Save the graph index to disk for fast restart.
    */
   async saveToDisk(graphIndexFile: string): Promise<void> {
+    if (this._unloaded) {
+      console.error("[OIL] Graph index not saved: the graph is unloaded.");
+      return;
+    }
     const persistedNodes: PersistedGraphNode[] = [];
     for (const [path, node] of this.nodes) {
       persistedNodes.push({
@@ -855,6 +890,7 @@ export class GraphIndex {
       }
 
       this._version++;
+      this._unloaded = false;
       this.nodes.clear();
       this.tagIndex.clear();
       this.titleIndex.clear();

@@ -202,6 +202,28 @@ describe("SemanticIndex — indexing", () => {
     expect(await index.search("migration", 5)).toEqual([]);
   });
 
+  it("keeps the sidecar when the graph is unloaded, and reads it back after its own unload", async () => {
+    const index = new SemanticIndex(vaultRoot, makeConfig());
+    await index.refresh(graph);
+    const released = new GraphIndex(vaultRoot);
+    await released.build();
+    released.unload();
+
+    // An unloaded graph lists no notes; reconciling against it would read
+    // every vector as orphaned and empty the sidecar for every session.
+    await index.refresh(released);
+    index.ensureFresh(released);
+    expect(index.busy).toBe(false);
+    const raw = await readFile(join(vaultRoot, DEFAULT_CONFIG.semantic.indexFile), "utf-8");
+    expect(Object.keys((JSON.parse(raw) as { entries: object }).entries)).toHaveLength(2);
+
+    index.unload();
+    expect(index.status).toBe("cold");
+    expect(index.stats.note_count).toBe(0);
+    await index.load();
+    expect(index.stats.note_count).toBe(2);
+  });
+
   it("names the layer that disabled it, rather than always blaming the yaml", async () => {
     const config = makeConfig({ enabled: false });
     // Pointing someone at oil.config.yaml when they passed `--no-semantic`
