@@ -353,6 +353,41 @@ describe("VaultWatcher — coalescing a burst", () => {
 
     expect(watcher.getStatus().pendingUpdates).toBe(0);
   });
+
+  it("waits on stop for a batch already being applied", { retry: 2 }, async () => {
+    burstDir = await mkdtemp(join(tmpdir(), "oil-burst-inflight-"));
+    const vault = join(burstDir, "vault");
+    await mkdir(vault, { recursive: true });
+    await writeFile(join(vault, "seed.md"), "# Seed\n", "utf-8");
+
+    const graph = new GraphIndex(vault);
+    await graph.build();
+    let entered = false;
+    let open!: () => void;
+    const gate = new Promise<void>((resolveFn) => (open = resolveFn));
+    const realUpdate = graph.updateNotes.bind(graph);
+    graph.updateNotes = async (paths: readonly string[]) => {
+      entered = true;
+      await gate;
+      return realUpdate(paths);
+    };
+
+    watcher = new VaultWatcher(vault, graph, new SessionCache());
+    watcher.start();
+    await watcher.whenReady();
+    await sleep(300);
+    await writeFile(join(vault, "late.md"), "# Late\n", "utf-8");
+    expect(await waitFor(() => entered, 10_000)).toBe(true);
+
+    // The caller unloads the graph next; returning now would do that under the batch.
+    let stopped = false;
+    const stopping = watcher.stop().then(() => (stopped = true));
+    await sleep(200);
+    expect(stopped).toBe(false);
+    open();
+    await stopping;
+    expect(graph.getNode("late.md")).toBeTruthy();
+  });
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

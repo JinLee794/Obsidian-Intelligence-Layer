@@ -13,7 +13,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   endpointIdentity,
@@ -22,6 +22,7 @@ import {
   proofMatches,
   readHandshakeLine,
   resolveSharedEndpoint,
+  sharedChildArgs,
   sharedRole,
   type SharedEndpoint,
 } from "../shared/endpoint.js";
@@ -166,6 +167,20 @@ describe("shared mode — role and endpoint", () => {
     const upper = endpointIdentity(vaultRoot.toUpperCase(), { OIL_LOCK_DIR: lockDir, oil_hydrate: "lazy" }, "entry");
     expect(upper).toBe(lower);
   });
+
+  it("hands spawned children an absolute --vault, since they run from another directory", () => {
+    const args = sharedChildArgs(
+      ["node", "/abs/cli.js", "mcp", "--vault=./My Vault", "--other=./x"],
+      ["--inspect=9229", "--max-old-space-size=512"],
+    );
+    expect(args).toEqual([
+      "--max-old-space-size=512",
+      "/abs/cli.js",
+      "mcp",
+      `--vault=${resolve("./My Vault")}`,
+      "--other=./x",
+    ]);
+  });
 });
 
 describe("shared mode — daemon", () => {
@@ -251,6 +266,70 @@ describe("shared mode — daemon", () => {
     });
     expect(loser).toBeNull();
   });
+
+  it("answers a session that connects while the daemon is still starting", async () => {
+    const endpoint = endpointFor(vaultRoot);
+    const starting = startDaemon(endpoint);
+
+    // Connect the moment the endpoint accepts, before startup has finished.
+    const socket = await new Promise<Socket>((resolveFn, reject) => {
+      const deadline = Date.now() + 10_000;
+      const tryConnect = () => {
+        const candidate = netConnect(endpoint.path);
+        candidate.once("connect", () => resolveFn(candidate));
+        candidate.once("error", () => {
+          candidate.destroy();
+          if (Date.now() > deadline) reject(new Error("endpoint never accepted"));
+          else setTimeout(tryConnect, 1);
+        });
+      };
+      tryConnect();
+    });
+    socket.on("error", () => {});
+    try {
+      const hello = await readHandshakeLine(socket, 1_000);
+      expect(hello.message.oil_shared).toBe("hello");
+    } finally {
+      socket.destroy();
+      await starting;
+    }
+  });
+
+  it("drops a session that sends an oversized frame and keeps serving the rest", async () => {
+    const endpoint = endpointFor(vaultRoot);
+    const daemon = await startDaemon(endpoint);
+    const healthy = await connectClient(endpoint, "healthy");
+
+    const { socket } = await openSession(endpoint);
+    const closedSocket = new Promise<void>((resolveFn) => socket.once("close", () => resolveFn()));
+    socket.write(Buffer.alloc(11 * 1024 * 1024, 0x61));
+    await closedSocket;
+
+    expect((await call(healthy, "get_health")).sharing.mode).toBe("shared");
+    await waitFor(() => daemon.sessions === 1);
+  }, 20_000);
+
+  it.skipIf(process.platform === "win32")(
+    "lets only one of two daemons replace a dead daemon's socket",
+    async () => {
+      const endpoint = endpointFor(vaultRoot);
+      // Not a live listener: connecting is refused, as with a crashed daemon's socket.
+      await writeFile(endpoint.path, "");
+      const options = {
+        vaultPath: vaultRoot,
+        endpoint,
+        idleMs: 60_000,
+        core: { watch: false },
+        log: () => {},
+      };
+      const started = await Promise.all([startSharedDaemon(options), startSharedDaemon(options)]);
+      for (const daemon of started) if (daemon) daemons.push(daemon);
+
+      expect(started.filter((daemon) => daemon !== null)).toHaveLength(1);
+      const client = await connectClient(endpoint, "after-takeover");
+      expect((await call(client, "get_health")).sharing.mode).toBe("shared");
+    },
+  );
 
   it("exits once its last session has been gone for the idle window", async () => {
     const endpoint = endpointFor(vaultRoot);

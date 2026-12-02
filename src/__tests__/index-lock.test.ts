@@ -182,6 +182,31 @@ describe("note write lock", () => {
     await lease.release();
   });
 
+  it("lets only one of many waiters take over a stale lease", async () => {
+    const note = join(tempDir, "n7", "contended.md");
+    await plantLease(note, { pid: 999_999_999, host: hostname(), token: "dead", note });
+
+    let active = 0;
+    let peak = 0;
+    await Promise.all(
+      Array.from({ length: 16 }, () =>
+        withNoteLock(
+          note,
+          async () => {
+            peak = Math.max(peak, ++active);
+            await new Promise((r) => setTimeout(r, 3));
+            active--;
+          },
+          { ...quiet, timeoutMs: 5_000 },
+        ),
+      ),
+    );
+
+    expect(peak).toBe(1);
+    expect(await exists(noteLockPath(note))).toBe(false);
+    expect(await exists(`${noteLockPath(note)}.reap`)).toBe(false);
+  });
+
   it("is a no-op when OIL_WRITE_LOCK=off", async () => {
     process.env.OIL_WRITE_LOCK = "off";
     try {

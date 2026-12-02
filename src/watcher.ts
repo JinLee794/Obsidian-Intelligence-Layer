@@ -19,6 +19,8 @@ import type { SessionCache } from "./cache.js";
 const RAW_EVENT_STORM_PER_SEC = 5000;
 /** Minimum gap between health checks of the same directory. */
 const DEAD_WATCH_RECHECK_MS = 2000;
+/** Longest `stop()` waits for a batch that is already being applied. */
+const STOP_FLUSH_WAIT_MS = 5000;
 
 /**
  * True when a raw event names the watched directory itself.
@@ -159,16 +161,11 @@ export class VaultWatcher {
   }
 
   /**
-   * Stop watching.
+   * Stop watching, and wait (bounded) for a batch already being applied.
    */
   async stop(): Promise<void> {
-    if (this.watcher) {
-      await this.watcher.close();
-      this.watcher = null;
-    }
-    this._ready = false;
-    this.readyPromise = Promise.resolve();
-    // Clear any pending debounced updates
+    // Timers first: a debounce firing while the watch closes would start a
+    // flush after this returned.
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -177,9 +174,26 @@ export class VaultWatcher {
       clearTimeout(this.flushDeadline);
       this.flushDeadline = null;
     }
+    if (this.watcher) {
+      await this.watcher.close();
+      this.watcher = null;
+    }
+    this._ready = false;
+    this.readyPromise = Promise.resolve();
     this.pendingChanges.clear();
     this.rawCounts.clear();
     this.lastDirCheck.clear();
+    // A caller about to unload the graph must not do it under a batch that is
+    // still writing to it. Bounded so a hung read cannot hold up shutdown.
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      this.flushChain.catch(() => {}),
+      new Promise<void>((resolveFn) => {
+        timer = setTimeout(resolveFn, STOP_FLUSH_WAIT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
   }
 
   getStatus(): {

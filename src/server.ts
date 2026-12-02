@@ -86,6 +86,7 @@ export interface CreateOilServerOptions {
 /** Counts background jobs so the vault is never released out from under one. */
 class BackgroundWork {
   private count = 0;
+  private waiters: (() => void)[] = [];
 
   get active(): number {
     return this.count;
@@ -99,7 +100,17 @@ class BackgroundWork {
       if (left) return;
       left = true;
       this.count--;
+      if (this.count > 0) return;
+      const waiters = this.waiters;
+      this.waiters = [];
+      for (const wake of waiters) wake();
     };
+  }
+
+  /** Resolves once no job is running. */
+  idle(): Promise<void> {
+    if (this.count === 0) return Promise.resolve();
+    return new Promise((resolveFn) => this.waiters.push(resolveFn));
   }
 
   async track<T>(work: () => Promise<T>): Promise<T> {
@@ -213,14 +224,21 @@ export async function createOilCore(
    * the meantime, the same way a new session does.
    */
   const release = async (): Promise<void> => {
+    // `canRelease` held when this was called, but a timer or a daily check
+    // already past its own guard can still start work. Stop every producer and
+    // let what is running finish before anything it writes to is dropped.
+    stopArchive();
+    stopArchive = () => {};
+    semantic.stop();
+    await watcher.stop();
+    await background.idle();
     // Progress first: a release must never cost the next load a rebuild.
     await graph
       .flush(graphFile)
       .catch((err) => console.error("[OIL] Could not save index before release:", err));
-    stopArchive();
-    stopArchive = () => {};
+    // A semantic refresh started in the meantime sees the unload and stops
+    // without saving; see SemanticIndex.unload.
     semantic.unload();
-    await watcher.stop();
     graph.unload();
     invalidateSearchIndex();
     cache.clear();

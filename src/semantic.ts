@@ -290,6 +290,11 @@ export class SemanticIndex {
   private indexedVersion = -1;
   /** In-flight refresh, so concurrent triggers coalesce instead of stacking. */
   private refreshing: Promise<void> | null = null;
+  /**
+   * Bumped by `unload()`. A refresh that began before it stops at its next
+   * await instead of refilling, or saving, the vectors it just lost.
+   */
+  private epoch = 0;
   private modelPulled = false;
   /** True once Ollama has actually answered this process. */
   private verified = false;
@@ -493,12 +498,13 @@ export class SemanticIndex {
    * entirely while the file's mtime is unchanged, which keeps the common
    * refresh from re-parsing a large JSON file.
    */
-  private async adoptFromSidecar(wanted: Map<string, string>): Promise<number> {
+  private async adoptFromSidecar(wanted: Map<string, string>, epoch: number): Promise<number> {
     let parsed: PersistedIndex;
     try {
       const info = await stat(this.indexPath);
       if (info.mtimeMs === this.sidecarMtimeMs) return 0;
       parsed = JSON.parse(await readFile(this.indexPath, "utf-8")) as PersistedIndex;
+      if (epoch !== this.epoch) return 0;
       this.sidecarMtimeMs = info.mtimeMs;
     } catch {
       return 0;
@@ -527,11 +533,11 @@ export class SemanticIndex {
   }
 
   /** Persist only when no other process is mid-embed, so its sidecar is not clobbered. */
-  private async saveIfUncontended(): Promise<void> {
+  private async saveIfUncontended(epoch: number): Promise<void> {
     const lease = await acquireIndexLock(this.vaultPath, "embed");
     if (!lease) return;
     try {
-      await this.save();
+      if (epoch === this.epoch) await this.save();
     } finally {
       await lease.release();
     }
@@ -578,6 +584,7 @@ export class SemanticIndex {
    * The sidecar is untouched; `load()` reads it back on the next use.
    */
   unload(): void {
+    this.epoch++;
     this.stop();
     this.vectors.clear();
     this.queryCache.clear();
@@ -706,6 +713,8 @@ export class SemanticIndex {
 
   private async runRefresh(graph: GraphIndex): Promise<void> {
     const version = graph.version;
+    const epoch = this.epoch;
+    const unloaded = () => epoch !== this.epoch;
 
     // Snapshot the desired state up front so notes edited mid-refresh are
     // caught by the version check rather than half-applied.
@@ -727,9 +736,10 @@ export class SemanticIndex {
     }
 
     // Another process may already have embedded what this one is missing.
-    if (await this.adoptFromSidecar(wanted)) {
+    if (await this.adoptFromSidecar(wanted, epoch)) {
       this.queryCache.clear();
     }
+    if (unloaded()) return;
 
     // A note that only moved — archived, or restored — keeps its text, so its
     // vector is carried to the new path instead of being embedded again.
@@ -779,11 +789,12 @@ export class SemanticIndex {
       // Reporting `ready` here made `get_health` claim health while searches
       // silently returned nothing.
       const reachable = await this.verifyReachable();
+      if (unloaded()) return;
       if (reachable) {
         this.state = "ready";
         this.reason = null;
       }
-      if (changed) await this.saveIfUncontended();
+      if (changed) await this.saveIfUncontended(epoch);
       else await this.retireConflictCopies();
       return;
     }
@@ -793,17 +804,20 @@ export class SemanticIndex {
     // vault does it; the rest serve what they have and adopt its output.
     const lease = await acquireIndexLock(this.vaultPath, "embed");
     if (!lease) {
-      await this.follow(graph);
+      if (!unloaded()) await this.follow(graph);
       return;
     }
 
     try {
+      if (unloaded()) return;
       // The previous holder may have finished just before we took over.
-      if (await this.adoptFromSidecar(wanted)) {
+      if (await this.adoptFromSidecar(wanted, epoch)) {
         pending = pendingNow();
         if (pending.length === 0) {
+          const reachable = await this.verifyReachable();
+          if (unloaded()) return;
           this.indexedVersion = version;
-          if (await this.verifyReachable()) {
+          if (reachable) {
             this.state = "ready";
             this.reason = null;
           }
@@ -812,7 +826,8 @@ export class SemanticIndex {
           return;
         }
       }
-      await this.embedPending(pending, texts, version, changed, lease);
+      if (unloaded()) return;
+      await this.embedPending(pending, texts, version, changed, lease, epoch);
     } finally {
       await lease.release();
     }
@@ -824,6 +839,7 @@ export class SemanticIndex {
     version: number,
     changed: boolean,
     lease: IndexLease,
+    epoch: number,
   ): Promise<void> {
     const previous = this.state;
     this.state = "indexing";
@@ -834,6 +850,7 @@ export class SemanticIndex {
       for (let i = 0; i < pending.length; i += this.config.batchSize) {
         const batch = pending.slice(i, i + this.config.batchSize);
         const vectors = await this.embed(batch.map(([path]) => texts.get(path) ?? ""));
+        if (epoch !== this.epoch) return;
         batch.forEach(([path, hash], offset) => {
           this.vectors.set(path, { hash, vector: vectors[offset] });
         });
@@ -846,6 +863,7 @@ export class SemanticIndex {
             console.error("[OIL] Semantic: embed lock was taken over — stopping this run.");
             return;
           }
+          if (epoch !== this.epoch) return;
           await this.save();
           lastCheckpoint = Date.now();
           console.error(
@@ -864,6 +882,8 @@ export class SemanticIndex {
         `[OIL] Semantic: embedded ${pending.length} note(s) — ${this.vectors.size} vectors ready.`,
       );
     } catch (err) {
+      // Unloaded mid-embed: the state below belongs to the next load.
+      if (epoch !== this.epoch) return;
       // A missing or broken Ollama is an expected deployment, not an error:
       // hold whatever vectors we already have and let the cascade run lexical.
       this.verified = false;

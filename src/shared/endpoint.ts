@@ -272,12 +272,20 @@ function sleepSync(ms: number): void {
 /**
  * Command line for a stub's launcher and the launcher's daemon: this same
  * entry point and subcommand, minus debugger flags whose port the parent holds.
+ *
+ * `--vault=` is made absolute: children run from the shared directory, and the
+ * CLI resolves the flag there, overriding the absolute OBSIDIAN_VAULT_PATH that
+ * `sharedChildEnv` passes.
  */
-export function sharedChildArgs(): string[] {
-  const execArgv = process.execArgv.filter(
-    (arg) => !arg.startsWith("--inspect") && !arg.startsWith("--debug"),
-  );
-  return [...execArgv, ...process.argv.slice(1)];
+export function sharedChildArgs(
+  argv: string[] = process.argv,
+  execArgv: string[] = process.execArgv,
+): string[] {
+  const nodeArgs = execArgv.filter((arg) => !arg.startsWith("--inspect") && !arg.startsWith("--debug"));
+  const scriptArgs = argv
+    .slice(1)
+    .map((arg) => (arg.startsWith("--vault=") ? `--vault=${resolve(arg.slice("--vault=".length))}` : arg));
+  return [...nodeArgs, ...scriptArgs];
 }
 
 /**

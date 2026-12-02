@@ -56,7 +56,17 @@ export class SocketServerTransport implements Transport {
   }
 
   private readonly onData = (chunk: Buffer): void => {
-    this.buffer.append(chunk);
+    if (this.closed) return;
+    try {
+      this.buffer.append(chunk);
+    } catch (err) {
+      // An oversized frame cannot be resynchronized; drop this session only.
+      // Thrown from a socket listener, it would take down every session.
+      this.onerror?.(err as Error);
+      this.socket.destroy();
+      this.onClose();
+      return;
+    }
     for (;;) {
       let message: JSONRPCMessage | null;
       try {

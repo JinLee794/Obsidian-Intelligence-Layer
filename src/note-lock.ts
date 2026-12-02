@@ -49,6 +49,8 @@ const MIN_POLL_MS = 5;
 const MAX_POLL_MS = 25;
 /** Consecutive refusals with no lease present before the directory is judged unwritable. */
 const MAX_REFUSALS = 3;
+/** A reaper that has held its marker this long died mid-way; the marker is cleared. */
+const REAP_STALE_MS = 5_000;
 
 export class NoteLockTimeoutError extends Error {
   constructor(
@@ -161,6 +163,36 @@ async function tryCreate(path: string, body: string): Promise<"created" | "busy"
   return "created";
 }
 
+/**
+ * Remove a stale lease, but only while holding its reap marker.
+ *
+ * Without the marker, two waiters could both judge the same lease stale; the
+ * first removes it and takes the lock, then the second removes the first's
+ * live lease. Under the marker the re-read and the unlink are one step, so a
+ * lease that changed since `observed` is left alone. True if it was removed.
+ */
+async function reapStale(path: string, observed: LeaseFile): Promise<boolean> {
+  const marker = `${path}.reap`;
+  try {
+    const handle = await open(marker, "wx");
+    await handle.close().catch(() => {});
+  } catch {
+    const info = await stat(marker).catch(() => null);
+    if (info && Date.now() - info.mtimeMs > REAP_STALE_MS) await unlink(marker).catch(() => {});
+    return false;
+  }
+  try {
+    const again = await readLease(path);
+    if (!again || again.raw !== observed.raw) return false;
+    return await unlink(path).then(
+      () => true,
+      () => false,
+    );
+  } finally {
+    await unlink(marker).catch(() => {});
+  }
+}
+
 export interface NoteLease {
   release(): Promise<void>;
 }
@@ -244,13 +276,12 @@ export async function acquireNoteLock(
       // Unreadable (gone, or mid-delete on Windows): wait briefly and retry.
       const current = await readLease(path);
       if (current && isStale(current, staleMs)) {
-        // Re-read just before removing, so a lease another process has just
-        // re-created is not deleted out from under it.
-        const again = await readLease(path);
-        if (!again || again.raw !== current.raw) continue;
-        log(`[OIL] Note write lock held by ${describeOwner(current.owner)} is stale — taking over.`);
-        // On failure (e.g. Windows delete-pending) fall through and wait.
-        if (await unlink(path).then(() => true, () => false)) continue;
+        // On failure (another reaper, a changed lease, or Windows
+        // delete-pending) fall through and wait.
+        if (await reapStale(path, current)) {
+          log(`[OIL] Note write lock held by ${describeOwner(current.owner)} was stale — took over.`);
+          continue;
+        }
       }
       holder = current ? describeOwner(current.owner) : null;
     }

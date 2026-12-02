@@ -467,4 +467,24 @@ describe("archive scheduler — one run per vault across processes", () => {
     await ran;
     expect(await exists("Projects/Apollo.md")).toBe(false);
   });
+
+  it("starts no run once stopped, and reports the due check as work in flight", async () => {
+    await buildVault("move");
+    const { graph, config } = await open();
+    config.archive.run = "daily";
+
+    const runs: Promise<void>[] = [];
+    const stop = startArchiveScheduler(vault, graph, config, undefined, undefined, (run) => {
+      const tracked = run();
+      runs.push(tracked);
+      return tracked;
+    });
+    // Its owner releases the vault while the first due check reads the manifest.
+    expect(runs).toHaveLength(1);
+    stop();
+    await Promise.all(runs);
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(await exists("Projects/Apollo.md")).toBe(true);
+  });
 });

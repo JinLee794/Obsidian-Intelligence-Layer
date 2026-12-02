@@ -168,7 +168,16 @@ class Relay {
   private toDaemon(line: Buffer, parsed: ParsedLine): void {
     const socket = this.socket;
     if (!socket) return;
-    if (parsed.isRequest && parsed.id !== undefined) this.pending.set(idKey(parsed.id), parsed.id);
+    if (parsed.isRequest && parsed.id !== undefined) {
+      this.pending.set(idKey(parsed.id), parsed.id);
+    } else if (parsed.method === "notifications/cancelled") {
+      // A cancelled request is never answered, so it must not be failed later
+      // as "restarted" if the daemon goes away.
+      const requestId = (parsed.message?.params as { requestId?: unknown } | undefined)?.requestId;
+      if (typeof requestId === "string" || typeof requestId === "number") {
+        this.pending.delete(idKey(requestId));
+      }
+    }
     if (!socket.write(Buffer.concat([line, NEWLINE]))) process.stdin.pause();
   }
 

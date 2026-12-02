@@ -13,9 +13,9 @@
  */
 
 import { createServer, connect, type Server, type Socket } from "node:net";
-import { readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CreateOilServerOptions, OilCore } from "../server.js";
+import type { CreateOilServerOptions, OilCore, createOilSession } from "../server.js";
 import type { SharingSnapshot } from "../tools/core.js";
 import { SERVER_VERSION } from "../version.js";
 import {
@@ -67,6 +67,11 @@ interface Session {
   socket: Socket;
 }
 
+interface Loaded {
+  createOilSession: typeof createOilSession;
+  core: Promise<OilCore>;
+}
+
 /**
  * Listen on the endpoint and serve the vault.
  *
@@ -89,16 +94,18 @@ export async function startSharedDaemon(options: SharedDaemonOptions): Promise<S
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolveFn) => (resolveClosed = resolveFn));
 
-  // Listen before loading anything heavy: two stubs that both found nothing
-  // listening may each start a daemon, and the loser should cost next to nothing.
+  // Sessions that connect while the server module is still loading wait on
+  // this rather than going unanswered until their handshake times out.
+  let resolveLoaded!: (value: Loaded) => void;
+  let rejectLoaded!: (err: unknown) => void;
+  const loaded = new Promise<Loaded>((resolveFn, rejectFn) => {
+    resolveLoaded = resolveFn;
+    rejectLoaded = rejectFn;
+  });
+  // Connections wait on this; a failed load is reported once, by stop().
+  loaded.catch(() => {});
+
   const server = createServer({ pauseOnConnect: true });
-  if (!(await listen(server, endpoint.path, log))) return null;
-
-  const { createOilCore, createOilSession } = await import("../server.js");
-  const corePromise = createOilCore(vaultPath, options.core ?? {});
-  // Connections wait on this; a failed build is reported once, by stop().
-  corePromise.catch(() => {});
-
   const snapshot = (sessionId: number): SharingSnapshot => ({
     mode: "shared",
     daemon_pid: process.pid,
@@ -157,8 +164,11 @@ export async function startSharedDaemon(options: SharedDaemonOptions): Promise<S
     }
 
     let core: OilCore;
+    let openSession: Loaded["createOilSession"];
     try {
-      core = await corePromise;
+      const ready = await loaded;
+      openSession = ready.createOilSession;
+      core = await ready.core;
     } catch {
       socket.destroy();
       return;
@@ -170,7 +180,7 @@ export async function startSharedDaemon(options: SharedDaemonOptions): Promise<S
 
     const id = ++nextSessionId;
     served++;
-    const mcp = createOilSession(core, { sharing: () => snapshot(id) });
+    const mcp = openSession(core, { sharing: () => snapshot(id) });
     const transport = new SocketServerTransport(socket, rest);
     sessions.set(id, { mcp, socket });
     // Chained before the session's own handler by Protocol.connect.
@@ -218,7 +228,7 @@ export async function startSharedDaemon(options: SharedDaemonOptions): Promise<S
       for (const { socket } of open) socket.destroy();
       await Promise.allSettled(open.map(({ mcp }) => mcp.close()));
       try {
-        const core = await corePromise;
+        const core = await (await loaded).core;
         await core.shutdown();
       } catch (err) {
         log(`Vault shutdown failed: ${(err as Error).message}`);
@@ -228,6 +238,23 @@ export async function startSharedDaemon(options: SharedDaemonOptions): Promise<S
     })();
     return stopping;
   };
+
+  // Listen before loading anything heavy: two stubs that both found nothing
+  // listening may each start a daemon, and the loser should cost next to nothing.
+  if (!(await listen(server, endpoint.path, log))) return null;
+
+  let corePromise: Promise<OilCore>;
+  try {
+    const serverModule = await import("../server.js");
+    corePromise = serverModule.createOilCore(vaultPath, options.core ?? {});
+    corePromise.catch(() => {});
+    resolveLoaded({ createOilSession: serverModule.createOilSession, core: corePromise });
+  } catch (err) {
+    rejectLoaded(err);
+    log(`Could not start: ${(err as Error).message}`);
+    await stop("startup failed");
+    return null;
+  }
 
   try {
     const core = await corePromise;
@@ -280,17 +307,64 @@ async function listen(server: Server, path: string, log: (line: string) => void)
 
   let err = await attempt();
   if (err?.code === "EADDRINUSE" && process.platform !== "win32" && !(await answers(path))) {
+    err = await takeOverStaleSocket(path, attempt, log);
+  }
+  if (!err) return true;
+  if (err.code === "EADDRINUSE") return false;
+  throw err;
+}
+
+/** A takeover marker older than this was left by a daemon that died mid-takeover. */
+const TAKEOVER_STALE_MS = 10_000;
+
+/**
+ * Replace a dead daemon's socket, one daemon at a time.
+ *
+ * Two daemons can both find the socket dead. Without the marker the second
+ * would unlink the socket the first has just bound and listen too, leaving two
+ * daemons on one vault. The holder re-probes before unlinking; anyone who
+ * cannot take the marker leaves the endpoint to the one who did.
+ */
+async function takeOverStaleSocket(
+  path: string,
+  attempt: () => Promise<NodeJS.ErrnoException | null>,
+  log: (line: string) => void,
+): Promise<NodeJS.ErrnoException | null> {
+  const marker = `${path}.takeover`;
+  const busy = Object.assign(new Error("Another daemon is taking over the endpoint"), {
+    code: "EADDRINUSE",
+  }) as NodeJS.ErrnoException;
+  if (!claimMarker(marker)) return busy;
+  try {
+    if (await answers(path)) return busy;
     log("Removing a stale socket left by a daemon that is no longer running.");
     try {
       unlinkSync(path);
     } catch {
       // Already gone.
     }
-    err = await attempt();
+    return await attempt();
+  } finally {
+    rmSync(marker, { force: true });
   }
-  if (!err) return true;
-  if (err.code === "EADDRINUSE") return false;
-  throw err;
+}
+
+/** Create the takeover marker, clearing one a dead daemon left behind. */
+function claimMarker(marker: string): boolean {
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      writeFileSync(marker, String(process.pid), { flag: "wx", mode: 0o600 });
+      return true;
+    } catch {
+      try {
+        if (Date.now() - statSync(marker).mtimeMs <= TAKEOVER_STALE_MS) return false;
+        rmSync(marker, { force: true });
+      } catch {
+        // Removed by its holder in the meantime; try again.
+      }
+    }
+  }
+  return false;
 }
 
 function answers(path: string): Promise<boolean> {
