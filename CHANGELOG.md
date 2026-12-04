@@ -2,6 +2,150 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2026-12-04
+
+### Added
+
+- **One shared server per vault, behind `OIL_SHARED=1` (experimental).** Hosts
+  keep one OIL process per chat, and each held its own index and watcher. A
+  3-process run on a 2,181-note vault used 546 MB private memory and 7,243
+  handles. With the flag set, each session's process is a thin relay. The
+  first one starts a background process that loads the vault once and serves
+  every session over a named pipe or Unix socket, each with its own MCP
+  connection. Connections prove they hold a per-user secret. If the shared
+  process cannot be reached, the session serves on its own. If it dies, the
+  relay restarts it and replays `initialize`. It exits
+  `OIL_SHARED_IDLE_SECONDS` (default 120) after its last session closes.
+  `get_health.sharing` reports the pid, session id and session count.
+  Sessions that connect while it is starting wait for it. A session that sends
+  a message over 10 MB is disconnected without affecting the others, and a
+  cancelled request no longer stays in the relay's pending table. On Linux and
+  macOS, when two sessions find a dead shared process's socket at once, only
+  one replaces it. The shared process gets the session's resolved vault path
+  and heap flags, but not its debugger flags.
+  In-process tests show 3 sessions sharing one load (1 hydration, same pid)
+  and 0 lost writes across sessions. Observed on Windows with a 1,396-note
+  vault: 6 sessions shared one process, with one load from disk, no full build
+  and one watcher. Together they used 387 MB private memory, where each
+  standalone server used about 155 MB. Off by default.
+
+### Changed
+
+- **The vault loads on first use, not at startup.** Hosts keep one server per
+  chat alive, and most chats never call a vault tool. Each one still read the
+  whole vault and started a file watcher. After connecting, OIL now only checks
+  that the vault path is reachable and reports `startup.phase: "idle"`. The
+  first gated tool call or `get_health` loads it. Observed on a 1,500-note
+  vault: nothing loaded and no `_oil-graph.json` written after 4 s idle, and a
+  first `search_vault` of 585 ms cold (61 ms when loaded at startup). Set
+  `OIL_HYDRATE=eager` to load at startup as before. An unreachable vault is
+  reported as `failed` at once, and retried on the next call.
+- **Writes no longer reset the search indexes.** Each write and each watcher
+  flush threw away the BM25 and fuzzy indexes, so the next search rebuilt them
+  from scratch. Both indexes already patch only the notes that changed, so the
+  reset is gone. Measured on 5,000 notes with the lexical and fuzzy search
+  functions: the first search after an edit dropped
+  from 103.9 ms to 36.4 ms. Over 10 edits, each followed by a search, the total
+  dropped from 1,108.9 ms to 480.1 ms. After a series of writes, watcher edits,
+  new files and deletes, BM25 ranking and fuzzy membership still match a fresh
+  rebuild.
+- **An idle session hands its vault back.** Each chat's server kept its whole
+  index in memory for as long as the chat stayed open, used or not. After
+  `OIL_IDLE_UNLOAD_MINUTES` (default 10) without a vault call, the server now
+  drops its loaded graph, search indexes, vectors and watcher. The saved
+  `_oil-graph.json` and `_oil-vectors.json` are kept, and the next vault call
+  reloads them. `get_health` does not reload. A release waits for in-flight
+  calls, index builds and embedding runs. It then stops the archive schedule,
+  embedding and the watcher, and waits for background work, the current
+  watcher batch and the graph save before dropping anything. An embedding run
+  that overlaps a release is discarded, not saved. Measured on a
+  2,181-note synthetic vault with the same steps run by hand: heap fell from
+  50 MB to 8 MB, and reloading took 1.3–1.5 s. RSS fell less (184 MB to
+  164 MB after a forced collection) because V8 keeps freed pages. `0` or `off`
+  keeps the vault loaded.
+- **Sessions share one memory budget.** Each server publishes its memory use
+  to `<OIL_LOCK_DIR>/servers`. When the servers holding a vault together pass
+  `OIL_MEMORY_BUDGET_MB` (default 15% of RAM, at most 2 GB), or free memory
+  drops below `OIL_MEMORY_FREE_FLOOR_MB` (default 10% of RAM, at least 1 GB;
+  off on macOS unless set), the least recently used idle server releases its
+  own vault. The most recently used server and any server mid-call are never
+  chosen, and no server signals another. `off` disables either limit.
+- **The keyword index is smaller.** BM25 postings are now typed arrays keyed by
+  term id, instead of a map of objects per term. Rankings are unchanged under
+  the existing BM25, retrieval and golden-query tests. Measured with a
+  prototype of the same layout on the 2,181-note vault: building the index
+  added 68 MB RSS instead of 93 MB.
+- **`get_health` reports memory.** A new `memory` section shows RSS, heap,
+  whether the vault is loaded, the idle window, the release count, the last
+  vault use, and what the shared budget last saw.
+
+### Fixed
+
+- **Parallel sessions no longer lose each other's writes.** Each server checked
+  `expected_mtime` and then wrote, so two servers editing the same note could
+  both pass the check, and one append silently replaced the other. Each write
+  now holds a per-note lease shared by every server, including the
+  `expected_mtime` check. Writes to different notes still run in parallel. A
+  writer that waits more than 10 s gets a retryable `CONFLICT`. Leases held by
+  a dead process, or older than 30 s, are taken over, by one waiter at a time.
+  `OIL_WRITE_LOCK=off`
+  falls back to the in-process queue only. Observed with 3 servers over 32
+  rounds: before, 32 of 89 acknowledged writes were lost. After, 0 were lost,
+  with exactly one write accepted per round and the rest getting `CONFLICT`.
+
+- **A server whose client is gone now exits.** If the client vanished without
+  closing stdin, the next response failed with `EPIPE`, the error was logged as
+  uncaught, and the server lived on with nobody to answer. An `EPIPE`, `EOF`,
+  `ECONNRESET` or destroyed-stream error on stdout or stdin now shuts it down.
+  Observed: 0.9.5 was still alive 10 s after the break, while the fixed build
+  exited (code 0) after 37 ms.
+- **A closed stderr no longer pins a CPU core.** When a host stopped reading
+  the server's log pipe but kept the session open, Node's console caught only
+  the first failed log write. The second one's `EPIPE` went uncaught, the
+  uncaught-exception guard logged it to the same dead pipe, and that looped
+  forever, using more than one core while still answering tools. A `stderr`
+  error listener now mutes logging after the first failure. The server keeps
+  serving, and stdin or stdout still decide when it exits. Observed: before the
+  fix, 50 uncaught exceptions within milliseconds of the first tool call. After
+  it, 0, and closing stdin still exits with code 0.
+- **Attachments no longer cost file handles.** chokidar held a handle for every
+  file under the vault, though changes to anything but notes were discarded.
+  Only note files (`.md`, `.markdown`, `.txt`) and folders are watched now.
+  Observed on a 400-note vault with 1,200 PNGs: 1,834 → 634 process handles,
+  the same as with no attachments.
+- **A deleted folder no longer pins a CPU core on Windows.** When a watched
+  folder was deleted with legacy (non-POSIX) semantics, or the vault root itself
+  was deleted, the watch handle looped forever at tens of thousands of events a
+  second. Each affected server used a full core until it exited, while
+  `get_health` reported nothing wrong. The watcher now spots this, closes the
+  dead handle (or stops watching if the vault root is gone), and reports it in
+  `get_health.watcher.released_dead_watches`, `last_released_watch` and
+  `last_error`. Observed on real servers: 111% → 0% of a core after a legacy
+  folder delete, and 110% → 0% after a vault-root delete.
+- **The graph index no longer drops notes changed during an update or a
+  save.** The startup pass removed every indexed note missing from its vault
+  listing, so a note created while the listing ran was removed again. A note
+  edited while its batch was being read could be overwritten by the older
+  copy. A save marked the index clean even when a note changed during the
+  write, so the shutdown flush skipped it. Loading on first use and idle
+  release made this more likely: in a replay of 191 recorded sessions, 14–20
+  sessions had up to 5 notes missing from the index until a later pass healed
+  it, against 3–6 before this release. Note files were never lost. The pass
+  now leaves alone any note changed since it started. It skips its removals
+  when the change log no longer reaches back that far. A save leaves the index
+  dirty if a note changed during it. Before the fix, deterministic repros lost
+  the note in 10 of 10 runs for a write during the listing, and 6–7 of 10 for
+  a write during a save. Regression tests cover the listing, the batch read,
+  an overflowed change log and the save.
+
+### Known issues
+
+- **Several users on one Linux machine share a lock folder.** The default,
+  `/tmp/oil-locks`, belongs to whoever runs OIL first, so other users' servers
+  usually can't create leases or shared sockets there. They fall back to
+  in-process write locking and serve each session on their own. Set
+  `OIL_LOCK_DIR` to a folder of your own.
+
 ## [0.9.5] - 2026-10-29
 
 ### Changed

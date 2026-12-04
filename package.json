@@ -1,6 +1,6 @@
 {
   "name": "@mcaps-microsoft/obsidian-intelligence-layer",
-  "version": "0.9.5",
+  "version": "0.10.0",
   "description": "Obsidian Intelligence Layer — Knowledge Layer MCP Server for AI Agent Workflows",
   "type": "module",
   "publishConfig": {

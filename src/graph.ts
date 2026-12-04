@@ -201,6 +201,8 @@ export class GraphIndex {
   private _version = 0;
   /** Mutations not yet persisted. Drives save-on-shutdown. */
   private _dirty = false;
+  /** Set by `unload()`; blocks saves until the graph is loaded again. */
+  private _unloaded = false;
 
   /**
    * Recent per-note mutations, so a derived index can refresh only what moved.
@@ -247,11 +249,39 @@ export class GraphIndex {
     return this._dirty;
   }
 
+  /** True after `unload()` until the next `build()` or `loadFromDisk()`. */
+  get unloaded(): boolean {
+    return this._unloaded;
+  }
+
   /** Persist only if there is something to persist. */
   async flush(graphIndexFile: string): Promise<boolean> {
-    if (!this._dirty) return false;
+    if (!this._dirty || this._unloaded) return false;
     await this.saveToDisk(graphIndexFile);
     return true;
+  }
+
+  /**
+   * Drop every in-memory node so an idle session stops holding the vault.
+   *
+   * Callers flush first. Until the next load, saves are refused: an emptied
+   * graph written over `_oil-graph.json` would cost every session a full
+   * rebuild. The version is bumped so derived indexes cannot serve stale hits.
+   */
+  unload(): void {
+    this._version++;
+    this.nodes.clear();
+    this.tagIndex.clear();
+    this.titleIndex.clear();
+    this.aliasIndex.clear();
+    this.rawOutLinks.clear();
+    this.fileMtimes.clear();
+    this.orphanedNames.clear();
+    this.orphanedAliases.clear();
+    this._namesDirty = false;
+    this.resetMutationLog();
+    this._dirty = false;
+    this._unloaded = true;
   }
 
   private recordMutation(path: string): void {
@@ -297,6 +327,7 @@ export class GraphIndex {
    */
   async build(): Promise<void> {
     this._building = true;
+    this._unloaded = false;
     this._version++;
     this.nodes.clear();
     this.tagIndex.clear();
@@ -753,6 +784,13 @@ export class GraphIndex {
    * Save the graph index to disk for fast restart.
    */
   async saveToDisk(graphIndexFile: string): Promise<void> {
+    if (this._unloaded) {
+      console.error("[OIL] Graph index not saved: the graph is unloaded.");
+      return;
+    }
+    // A change landing while the file is written is not in it, so it must
+    // leave the graph dirty for the next flush.
+    const savedVersion = this._version;
     const persistedNodes: PersistedGraphNode[] = [];
     for (const [path, node] of this.nodes) {
       persistedNodes.push({
@@ -798,7 +836,7 @@ export class GraphIndex {
     }
     await sweepStaleTemps(fullPath);
     await this.removeConflictCopies(graphIndexFile);
-    this._dirty = false;
+    if (this._version === savedVersion) this._dirty = false;
     console.error(`[OIL] Graph index saved: ${persistedNodes.length} nodes.`);
   }
 
@@ -855,6 +893,7 @@ export class GraphIndex {
       }
 
       this._version++;
+      this._unloaded = false;
       this.nodes.clear();
       this.tagIndex.clear();
       this.titleIndex.clear();
@@ -954,15 +993,26 @@ export class GraphIndex {
         }
       }
 
+      // Write tools and the watcher keep updating notes while this pass waits
+      // on the disk. Whatever they touched is newer than what the pass read, so
+      // the pass must neither remove nor overwrite it.
+      const walkStart = this._version;
       const vaultNotes = await listAllNotes(this.vaultPath);
       const present = new Set(vaultNotes);
       let reindexed = 0;
 
-      // Remove notes that no longer exist in the vault
-      for (const path of [...this.nodes.keys()]) {
-        if (!present.has(path)) {
-          this.removeNoteDeferred(path);
-          reindexed++;
+      // Remove notes that no longer exist in the vault. A note written during
+      // the walk is kept, since the walk may have listed its folder first. If
+      // the change log no longer reaches back to the walk's start, which notes
+      // moved is unknown, so removals wait for the next pass.
+      const movedDuringWalk = this.changesSince(walkStart);
+      if (movedDuringWalk) {
+        const moved = new Set(movedDuringWalk);
+        for (const path of [...this.nodes.keys()]) {
+          if (!present.has(path) && !moved.has(path)) {
+            this.removeNoteDeferred(path);
+            reindexed++;
+          }
         }
       }
 
@@ -998,10 +1048,18 @@ export class GraphIndex {
       let lastCheckpoint = Date.now();
       for (let offset = 0; offset < changed.length; offset += BATCH_SIZE) {
         const batch = changed.slice(offset, offset + BATCH_SIZE);
+        const batchStart = this._version;
         const parsed = await mapWithConcurrency(batch, IO_CONCURRENCY, (notePath) =>
           this.readNote(notePath),
         );
+        // A note updated while the batch was read already holds a copy at least
+        // as new as this one. If the log can't say which notes those were, the
+        // whole batch waits for the next pass rather than risk overwriting one.
+        const movedDuringRead = this.changesSince(batchStart);
+        if (!movedDuringRead) continue;
+        const moved = new Set(movedDuringRead);
         for (let i = 0; i < batch.length; i++) {
+          if (moved.has(batch[i])) continue;
           this.removeNoteDeferred(batch[i]);
           const note = parsed[i];
           if (note) this.applyNote(note);

@@ -5,9 +5,10 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
 import { VaultWatcher } from "../watcher.js";
 import { GraphIndex } from "../graph.js";
 import { SessionCache } from "../cache.js";
-import { mkdtemp, rm, mkdir, writeFile, unlink, stat } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, unlink, stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 
 let tempDir: string;
 let vaultRoot: string;
@@ -351,5 +352,233 @@ describe("VaultWatcher — coalescing a burst", () => {
     await watcher.stop();
 
     expect(watcher.getStatus().pendingUpdates).toBe(0);
+  });
+
+  it("waits on stop for a batch already being applied", { retry: 2 }, async () => {
+    burstDir = await mkdtemp(join(tmpdir(), "oil-burst-inflight-"));
+    const vault = join(burstDir, "vault");
+    await mkdir(vault, { recursive: true });
+    await writeFile(join(vault, "seed.md"), "# Seed\n", "utf-8");
+
+    const graph = new GraphIndex(vault);
+    await graph.build();
+    let entered = false;
+    let open!: () => void;
+    const gate = new Promise<void>((resolveFn) => (open = resolveFn));
+    const realUpdate = graph.updateNotes.bind(graph);
+    graph.updateNotes = async (paths: readonly string[]) => {
+      entered = true;
+      await gate;
+      return realUpdate(paths);
+    };
+
+    watcher = new VaultWatcher(vault, graph, new SessionCache());
+    watcher.start();
+    await watcher.whenReady();
+    await sleep(300);
+    await writeFile(join(vault, "late.md"), "# Late\n", "utf-8");
+    expect(await waitFor(() => entered, 10_000)).toBe(true);
+
+    // The caller unloads the graph next; returning now would do that under the batch.
+    let stopped = false;
+    const stopping = watcher.stop().then(() => (stopped = true));
+    await sleep(200);
+    expect(stopped).toBe(false);
+    open();
+    await stopping;
+    expect(graph.getNode("late.md")).toBeTruthy();
+  });
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await sleep(50);
+  }
+  return check();
+}
+
+function rawEvents(watcher: VaultWatcher): NodeJS.EventEmitter {
+  return (watcher as unknown as { watcher: NodeJS.EventEmitter }).watcher;
+}
+
+describe("VaultWatcher — attachments", () => {
+  let watcher: VaultWatcher | undefined;
+  let dir: string | undefined;
+
+  afterEach(async () => {
+    await watcher?.stop();
+    watcher = undefined;
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  it("holds no watch on files that can never be notes, and still sees notes beside them", { retry: 2 }, async () => {
+    dir = await mkdtemp(join(tmpdir(), "oil-attachments-"));
+    const vault = join(dir, "vault");
+    await mkdir(join(vault, "notes"), { recursive: true });
+    await mkdir(join(vault, "assets"), { recursive: true });
+    await writeFile(join(vault, "notes", "a.md"), "# A\n", "utf-8");
+    for (let i = 0; i < 5; i++) {
+      await writeFile(join(vault, "notes", `pic${i}.png`), Buffer.alloc(64));
+      await writeFile(join(vault, "assets", `pic${i}.png`), Buffer.alloc(64));
+    }
+
+    const graph = new GraphIndex(vault);
+    await graph.build();
+    watcher = new VaultWatcher(vault, graph, new SessionCache());
+    watcher.start();
+    await watcher.whenReady();
+
+    const watched = (rawEvents(watcher) as unknown as {
+      getWatched(): Record<string, string[]>;
+    }).getWatched();
+    const entries = Object.values(watched).flat();
+    expect(entries).toContain("a.md");
+    expect(entries).toContain("assets");
+    expect(entries.filter((name) => name.endsWith(".png"))).toEqual([]);
+
+    // A folder holding only attachments is still watched for the notes that land in it.
+    await writeFile(join(vault, "assets", "late.md"), "# Late\n", "utf-8");
+    expect(await waitFor(() => graph.getNode("assets/late.md") !== undefined, 10_000)).toBe(true);
+  });
+});
+
+/**
+ * Delete an empty directory with legacy Windows semantics, as older tools and
+ * some sync engines do. While any handle is open the name stays listed as
+ * "delete pending".
+ */
+function legacyDeleteDir(path: string): void {
+  const script = `
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class OilLegacyDelete {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref byte info, uint size);
+  public static void Run(string path) {
+    // DELETE access, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+    using (SafeFileHandle h = CreateFileW(path, 0x00010000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+      if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+      byte deleteFile = 1;
+      // FileDispositionInfo, the pre-POSIX delete.
+      if (!SetFileInformationByHandle(h, 4, ref deleteFile, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+  }
+}
+'@
+[OilLegacyDelete]::Run($env:OIL_TEST_LEGACY_DELETE)
+`;
+  execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { env: { ...process.env, OIL_TEST_LEGACY_DELETE: path }, stdio: "pipe" },
+  );
+}
+
+/**
+ * On Windows a watch handle left on a deleted directory loops forever at tens
+ * of thousands of events a second, pinning a core per handle. These cover the
+ * two ways chokidar never closes such a handle by itself.
+ */
+describe("VaultWatcher — watches on deleted directories", () => {
+  let watcher: VaultWatcher | undefined;
+  let dir: string | undefined;
+
+  afterEach(async () => {
+    await watcher?.stop();
+    watcher = undefined;
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  async function startOn(vault: string): Promise<{ graph: GraphIndex; watcher: VaultWatcher }> {
+    const graph = new GraphIndex(vault);
+    await graph.build();
+    watcher = new VaultWatcher(vault, graph, new SessionCache());
+    watcher.start();
+    await watcher.whenReady();
+    return { graph, watcher };
+  }
+
+  it.runIf(process.platform === "win32")(
+    "closes the watch on a folder deleted with legacy semantics, then watches it again once recreated",
+    { timeout: 60_000 },
+    async () => {
+      dir = await mkdtemp(join(tmpdir(), "oil-deadwatch-"));
+      const vault = join(dir, "vault");
+      await mkdir(join(vault, "gone"), { recursive: true });
+      await writeFile(join(vault, "seed.md"), "# Seed\n", "utf-8");
+      const { graph, watcher: w } = await startOn(vault);
+
+      let raw = 0;
+      rawEvents(w).on("raw", () => raw++);
+
+      legacyDeleteDir(join(vault, "gone"));
+
+      expect(await waitFor(() => w.getStatus().released_dead_watches > 0, 10_000)).toBe(true);
+      expect(w.getStatus().last_released_watch).toBe("gone");
+      expect(w.getStatus().active).toBe(true);
+
+      await sleep(300);
+      const settled = raw;
+      await sleep(1000);
+      // Before the fix this was tens of thousands and never stopped.
+      expect(raw - settled).toBeLessThan(100);
+      // Closing the last handle lets the pending delete finish.
+      expect(await readdir(vault)).not.toContain("gone");
+
+      await mkdir(join(vault, "gone"));
+      await writeFile(join(vault, "gone", "back.md"), "# Back\n", "utf-8");
+      expect(await waitFor(() => graph.getNode("gone/back.md") !== undefined, 10_000)).toBe(true);
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "stops watching once the vault root itself is deleted",
+    { timeout: 30_000 },
+    async () => {
+      dir = await mkdtemp(join(tmpdir(), "oil-deadroot-"));
+      const vault = join(dir, "vault");
+      await mkdir(vault, { recursive: true });
+      await writeFile(join(vault, "seed.md"), "# Seed\n", "utf-8");
+      const { watcher: w } = await startOn(vault);
+
+      await rm(vault, { recursive: true, force: true });
+
+      expect(await waitFor(() => !w.getStatus().active, 10_000)).toBe(true);
+      expect(w.getStatus().last_error).toMatch(/vault root is no longer readable/);
+      expect(w.getStatus().last_released_watch).toBe(".");
+    },
+  );
+
+  it("keeps watching a folder that can still be listed", { retry: 2 }, async () => {
+    dir = await mkdtemp(join(tmpdir(), "oil-livewatch-"));
+    const vault = join(dir, "vault");
+    const folder = join(vault, "busy");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(vault, "seed.md"), "# Seed\n", "utf-8");
+    const { graph, watcher: w } = await startOn(vault);
+
+    // A self-rename and a burst past the storm threshold, as a sync might raise.
+    const inner = rawEvents(w);
+    inner.emit("raw", "rename", `\\\\?\\${folder}`, { watchedPath: folder });
+    inner.emit("raw", "rename", folder, { watchedPath: folder });
+    for (let i = 0; i < 6000; i++) inner.emit("raw", "change", `n${i}.md`, { watchedPath: folder });
+    await sleep(300);
+
+    expect(w.getStatus().released_dead_watches).toBe(0);
+    expect(w.getStatus().active).toBe(true);
+
+    await writeFile(join(folder, "still-seen.md"), "# Still seen\n", "utf-8");
+    expect(await waitFor(() => graph.getNode("busy/still-seen.md") !== undefined, 10_000)).toBe(true);
   });
 });

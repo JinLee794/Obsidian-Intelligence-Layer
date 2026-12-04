@@ -49,10 +49,12 @@ interface Stub {
   /** Requests seen, so tests can assert re-embedding actually was skipped. */
   embedCalls: string[][];
   failNext: boolean;
+  /** When set, embed responses wait for it. */
+  gate: Promise<void> | null;
 }
 
 async function startStub(): Promise<Stub> {
-  const stub: Partial<Stub> = { embedCalls: [], failNext: false };
+  const stub: Partial<Stub> = { embedCalls: [], failNext: false, gate: null };
 
   const server = createServer((req, res) => {
     let body = "";
@@ -71,8 +73,10 @@ async function startStub(): Promise<Stub> {
       const parsed = JSON.parse(body || "{}") as { input?: string[] };
       const inputs = parsed.input ?? [];
       stub.embedCalls!.push(inputs);
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ embeddings: inputs.map(fakeEmbedding) }));
+      void (stub.gate ?? Promise.resolve()).then(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ embeddings: inputs.map(fakeEmbedding) }));
+      });
     });
   });
 
@@ -129,6 +133,7 @@ afterAll(async () => {
 beforeEach(async () => {
   stub.embedCalls.length = 0;
   stub.failNext = false;
+  stub.gate = null;
   // Each test models a fresh process with no sidecar. Without this, a new index
   // adopts vectors an earlier test persisted — correct in production, where it
   // is how parallel sessions share one embedding pass, but not what these
@@ -200,6 +205,51 @@ describe("SemanticIndex — indexing", () => {
     expect(index.status).toBe("disabled");
     expect(stub.embedCalls).toHaveLength(0);
     expect(await index.search("migration", 5)).toEqual([]);
+  });
+
+  it("keeps the sidecar when the graph is unloaded, and reads it back after its own unload", async () => {
+    const index = new SemanticIndex(vaultRoot, makeConfig());
+    await index.refresh(graph);
+    const released = new GraphIndex(vaultRoot);
+    await released.build();
+    released.unload();
+
+    // An unloaded graph lists no notes; reconciling against it would read
+    // every vector as orphaned and empty the sidecar for every session.
+    await index.refresh(released);
+    index.ensureFresh(released);
+    expect(index.busy).toBe(false);
+    const raw = await readFile(join(vaultRoot, DEFAULT_CONFIG.semantic.indexFile), "utf-8");
+    expect(Object.keys((JSON.parse(raw) as { entries: object }).entries)).toHaveLength(2);
+
+    index.unload();
+    expect(index.status).toBe("cold");
+    expect(index.stats.note_count).toBe(0);
+    await index.load();
+    expect(index.stats.note_count).toBe(2);
+  });
+
+  it("abandons a refresh it was unloaded under, without refilling or saving", async () => {
+    const index = new SemanticIndex(vaultRoot, makeConfig());
+    let open!: () => void;
+    stub.gate = new Promise<void>((resolveFn) => (open = resolveFn));
+    const running = index.refresh(graph);
+    for (let i = 0; i < 200 && stub.embedCalls.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(stub.embedCalls.length).toBeGreaterThan(0);
+
+    index.unload();
+    open();
+    await running;
+
+    expect(index.status).toBe("cold");
+    expect(index.stats.note_count).toBe(0);
+    await expect(readFile(join(vaultRoot, DEFAULT_CONFIG.semantic.indexFile), "utf-8")).rejects.toThrow();
+
+    // The embed lease went with it, so the next load embeds normally.
+    await index.refresh(graph);
+    expect(index.stats.note_count).toBe(2);
   });
 
   it("names the layer that disabled it, rather than always blaming the yaml", async () => {

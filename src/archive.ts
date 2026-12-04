@@ -600,6 +600,8 @@ export function startArchiveScheduler(
   config: OilConfig,
   cache?: SessionCache,
   onRun: (result: ArchiveRunResult) => void = () => {},
+  /** Wraps each run, so the caller can tell when one is in flight. */
+  track: (run: () => Promise<void>) => Promise<void> = (run) => run(),
 ): () => void {
   const archive = config.archive;
   if (!archive.enabled || archive.run === "manual" || archive.rules.length === 0) {
@@ -607,8 +609,14 @@ export function startArchiveScheduler(
   }
 
   let running = false;
-  const runOnce = async (reason: string, due?: () => Promise<boolean>): Promise<void> => {
-    if (running) return;
+  // Set by the returned stop function: a run that has not yet reached the vault
+  // must not start once its owner is releasing or shutting down.
+  let stopped = false;
+  const halted = () => stopped || graph.unloaded;
+  const runOnce = (reason: string, due?: () => Promise<boolean>): Promise<void> =>
+    running || stopped ? Promise.resolve() : track(() => runUntracked(reason, due));
+  const runUntracked = async (reason: string, due?: () => Promise<boolean>): Promise<void> => {
+    if (running || halted()) return;
     running = true;
     // Every session runs this scheduler. Without a per-vault lease, parallel
     // sessions would move the same notes and race on the manifest at once.
@@ -618,8 +626,10 @@ export function startArchiveScheduler(
       return;
     }
     try {
+      if (halted()) return;
       // Another process may have finished a run while this one waited to check.
       if (due && !(await due())) return;
+      if (halted()) return;
       const result = await applyArchive(vaultPath, graph, config, { cache });
       if (result.archived.length > 0 || result.skipped.length > 0) {
         console.error(
@@ -637,9 +647,13 @@ export function startArchiveScheduler(
     }
   };
 
+  const stop = (): void => {
+    stopped = true;
+  };
+
   if (archive.run === "on_start") {
     void runOnce("on start");
-    return () => {};
+    return stop;
   }
 
   const isDue = async (): Promise<boolean> => {
@@ -647,13 +661,20 @@ export function startArchiveScheduler(
     const last = manifest.lastRunAt ? Date.parse(manifest.lastRunAt) : NaN;
     return !Number.isFinite(last) || Date.now() - last >= DAY_MS;
   };
-  const runIfDue = async (): Promise<void> => {
-    if (await isDue()) await runOnce("daily", isDue);
-  };
+  // Tracked from the first manifest read, so the caller sees the check in flight.
+  const runIfDue = (): Promise<void> =>
+    running || stopped
+      ? Promise.resolve()
+      : track(async () => {
+          if (await isDue()) await runUntracked("daily", isDue);
+        });
   void runIfDue();
   const timer = setInterval(() => void runIfDue(), SCHEDULE_CHECK_MS);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return () => {
+    stop();
+    clearInterval(timer);
+  };
 }
 
 // ─── Manifest ─────────────────────────────────────────────────────────────────

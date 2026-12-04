@@ -225,6 +225,12 @@ An MCP client configures a server through `command`, `args` and `env` — not th
 | — | `OIL_EXCLUDE_FOLDERS` | Comma-separated folders kept out of results |
 | — | `OIL_INDEX_LOCK=off` | Let every process index independently (default: one indexer per vault) |
 | — | `OIL_LOCK_DIR` | Where index leases live (default `<os tmpdir>/oil-locks`) |
+| — | `OIL_IDLE_UNLOAD_MINUTES` | Release the loaded vault after this many idle minutes (default `10`; `0` or `off` keeps it loaded) |
+| — | `OIL_MEMORY_BUDGET_MB` | Ceiling on the memory of all OIL processes holding a vault (default 15% of RAM, at most 2048; `off` disables) |
+| — | `OIL_MEMORY_FREE_FLOOR_MB` | Release idle sessions while free memory is below this (default 10% of RAM, at least 1024; off on macOS unless set) |
+| — | `OIL_SHARED=1` | Experimental: serve every session for a vault from one shared process (default off; see below) |
+| — | `OIL_SHARED_IDLE_SECONDS` | How long the shared process outlives its last session (default `120`; `0` exits at once) |
+| — | `OIL_SHARED_CONNECT_TIMEOUT_MS` | How long a session waits to reach or start the shared process before serving on its own (default `15000`) |
 
 #### Many parallel sessions
 
@@ -235,6 +241,25 @@ Each MCP session starts its own OIL process. To keep a burst of sessions from in
 - **Scheduled archiving** — one process runs it; the others skip that run.
 
 Leases sit in the OS temp directory, not the synced vault. A crashed holder is detected by pid probe and a 60s heartbeat, so it never wedges indexing.
+
+#### Memory across sessions
+
+Every session that has loaded the vault holds its own copy of the index, so memory grows with the number of open chats. Two limits keep that bounded:
+
+- **Idle release** — a session that makes no vault call for `OIL_IDLE_UNLOAD_MINUTES` (default 10) drops its loaded index, keeping `_oil-graph.json` and `_oil-vectors.json` on disk. The next vault call reloads it, which took about 1.5 s on a 2,000-note vault; `get_health` does not reload it.
+- **Shared budget** — each session publishes its memory use to `<OIL_LOCK_DIR>/servers` every 30s. When the sessions holding a vault together exceed `OIL_MEMORY_BUDGET_MB`, or free memory drops below `OIL_MEMORY_FREE_FLOOR_MB`, the least recently used idle session releases its own vault. The session used most recently, and any session mid-call, is never chosen. No session signals or stops another.
+
+`get_health.memory` shows this session's RSS and heap, whether its vault is loaded, its release count, and what the budget last saw. The operating system may report less of a release than the heap does, because V8 keeps freed pages for a while. To trade a little speed for a smaller heap, pass V8 flags through the client config, for example `"NODE_OPTIONS": "--max-semi-space-size=1"`.
+
+#### One shared server (experimental, opt-in)
+
+With `OIL_SHARED=1`, each session still launches OIL, but that process is a thin relay. The first session for a vault starts a background process that loads the vault once and serves every session over a local named pipe (Windows) or Unix socket. Sessions then share one graph, one watcher, one set of search indexes and one write lock per note, so writes from different sessions are serialised in one place. Each session keeps its own MCP connection. `get_health.sharing` shows the shared process's pid, this session's id and how many sessions it is serving.
+
+- **Who shares** — only sessions with the same OIL build, Node binary, user, vault, `OIL_LOCK_DIR`, `OIL_*` settings and `NODE_OPTIONS`. Anything else gets its own shared process.
+- **Access** — the pipe name comes from a secret in a private directory under `OIL_LOCK_DIR`, and each connection proves knowledge of that secret before it is served. The shared process logs to `<OIL_LOCK_DIR>/shared/<key>.log`.
+- **Failure** — if the shared process cannot be reached or started within `OIL_SHARED_CONNECT_TIMEOUT_MS`, the session serves on its own as if the flag were unset. If the shared process dies, the relay starts a new one and replays the session's `initialize`. Requests that were in flight get a `-32000` error and can be retried. After more than 5 restarts in a minute, or if no shared process can be reached again, the relay ends the session.
+- **Lifetime** — the shared process exits `OIL_SHARED_IDLE_SECONDS` after its last session closes, or 15 s after start if no session connects.
+- **Limits** — every session runs on one event loop, so a slow call delays the others. Requests the server makes to a client during a restart are dropped. Process-tree kills of a session do not reach the shared process, by design.
 
 So a user who wants lexical-only search adds one line to their client config, with no edit to the vault:
 
@@ -644,17 +669,23 @@ When `node dist/index.js` runs:
 2. Load oil.config.yaml (or use defaults)
 3. Register the MCP tools (core + retrieve + write + domain)
 4. Connect stdio transport → client sees a live server
+5. Check that the vault path is reachable (nothing is read yet)
 
-   ...then, in the background (the "hydration gate"):
+   ...then, on the first vault tool call or get_health (the "hydration gate";
+   at startup instead with OIL_HYDRATE=eager):
 
-5. Preflight the vault path
-6. Load graph index from _oil-graph.json (or full-build if first run)
-7. Load persisted vectors for the semantic tier
-8. Revalidate notes that changed since the index was written
-9. Start chokidar file watcher (invalidates caches on vault changes)
+6. Preflight the vault path
+7. Load graph index from _oil-graph.json (or full-build if first run)
+8. Load persisted vectors for the semantic tier
+9. Revalidate notes that changed since the index was written
+10. Start chokidar file watcher (invalidates caches on vault changes)
+
+   ...and after OIL_IDLE_UNLOAD_MINUTES without a vault call, or when the
+   shared memory budget picks this session, release steps 7-10. The next
+   vault call runs them again.
 ```
 
-Steps 5-9 do not block the handshake. See
+Steps 6-10 do not block the handshake. See
 [Startup: the handshake comes first](#startup-the-handshake-comes-first).
 
 ### Request Flow (Example: read the Team section from a customer note)
@@ -689,7 +720,7 @@ transport *before* it touches the vault:
 ```
 connect stdio transport  ──▶  client sees a live server (~700ms, any vault size)
         │
-        └─ hydration gate (background)
+        └─ hydration gate (on first use)
              ├─ preflight vault path
              ├─ load or build the graph index
              ├─ load persisted vectors
@@ -704,12 +735,30 @@ deliberately ungated — it is how you find out what the others are waiting on:
 { "startup": { "phase": "warming", "attempts": 1, "duration_ms": 1840 } }
 ```
 
+Loading waits for demand. Hosts keep one server alive per chat, and most chats
+never call a vault tool, so after connecting OIL only checks that the vault path
+is reachable and stays in phase `idle`. It reads nothing and starts no watcher.
+The first gated tool call, or `get_health`, loads the vault. On a cold
+1,500-note vault with no saved index, that first call took about 0.6 s. Set
+`OIL_HYDRATE=eager` to load at startup as before. An unreachable vault is
+reported as `failed` straight away, and is retried on the next call.
+
 If hydration fails — vault not mounted yet, a synced folder mid-sync, a
 transient FS error — it retries with backoff (1s, 2s, 5s, 15s, 30s) and the
 failure reason is reported rather than thrown. A vault that appears late heals
 itself without a restart. Watcher errors (EMFILE, ENOSPC, EPERM — routine with
 OneDrive and antivirus on Windows) are recorded in
-`get_health.watcher.last_error` instead of killing the process.
+`get_health.watcher.last_error` instead of killing the process. On Windows, a
+watch left on a deleted folder would otherwise loop at full CPU. Such watches
+are closed and counted in `get_health.watcher.released_dead_watches`. If the
+vault root itself is deleted, watching stops and `last_error` says why. Only
+note files (`.md`, `.markdown`, `.txt`) and folders are watched, so attachments
+cost no OS handles.
+
+A server whose client has gone exits instead of lingering. Besides stdin closing,
+an `EPIPE`, `EOF`, `ECONNRESET` or destroyed-stream error on stdout or stdin
+shuts it down. A closed stderr alone does not: the server stops logging and keeps
+serving, rather than looping on errors it can no longer report.
 
 This contract is enforced by tests, not convention: `npm run test:startup`
 covers the ordering over an in-memory transport, and `npm run test:startup:e2e`

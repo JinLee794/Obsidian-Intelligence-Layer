@@ -13,7 +13,7 @@
  * Usage: node scripts/startup-contract.mjs [--notes=2000] [--budget=3000]
  */
 
-import { mkdtemp, mkdir, writeFile, rm, unlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -474,6 +474,165 @@ try {
       stderr.includes("Shutting down"),
       "closing stdin runs the shutdown path, so the index is saved on the way out",
     );
+  }
+
+  // ── A closed stderr must not become a CPU spin ────────────────────────────
+  //
+  // Hosts may stop reading our log pipe while keeping the session. Node's
+  // console guards only the first failed write; the second one's EPIPE went
+  // uncaught, the uncaught-exception guard logged it to the same dead pipe, and
+  // that looped forever at more than one core. The read end is closed before
+  // the server logs anything, and the first vault call then logs plenty. A
+  // preload counts uncaught exceptions and exits at 50, so a regression fails
+  // here in milliseconds instead of spinning.
+  {
+    const preload = join(tempRoot, "stderr-monitor.cjs");
+    const report = join(tempRoot, "stderr-monitor.json");
+    await writeFile(
+      preload,
+      `const fs = require("node:fs");
+let uncaught = 0, stderrErrors = 0;
+process.on("uncaughtExceptionMonitor", () => { if (++uncaught >= 50) process.exit(70); });
+const emit = process.stderr.emit;
+process.stderr.emit = function (event, ...args) {
+  if (event === "error") stderrErrors++;
+  return emit.call(this, event, ...args);
+};
+process.on("exit", () => fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify({ uncaught, stderrErrors })));
+`,
+      "utf-8",
+    );
+    const child = spawn(process.execPath, ["--require", preload, entry], {
+      cwd: tempRoot,
+      env: { ...process.env, OBSIDIAN_VAULT_PATH: vault, OIL_SEMANTIC: "off", OIL_HYDRATE: "lazy" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stderr.destroy();
+    const exited = new Promise((r) => child.on("exit", (code) => r(code)));
+
+    let stdout = "";
+    const answered = new Promise((r) =>
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+        if (stdout.includes('"id":2')) r(true);
+      }),
+    );
+    const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    send({
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "startup-contract", version: "1.0.0" },
+      },
+    });
+    send({ method: "notifications/initialized" });
+    send({ id: 2, method: "tools/call", params: { name: "search_vault", arguments: { query: "note", limit: 1 } } });
+
+    const timeout = (ms, value) => new Promise((r) => setTimeout(() => r(value), ms));
+    const servedSearch = await Promise.race([answered, exited.then(() => false), timeout(30000, false)]);
+    await timeout(1000); // let post-hydration logging (watcher ready, index save) hit the dead pipe too
+    child.stdin.end();
+    const exitCode = await Promise.race([exited, timeout(20000, "hung")]);
+    if (exitCode === "hung") child.kill("SIGKILL");
+    const counts = await readFile(report, "utf-8").then(JSON.parse, () => ({}));
+
+    check(counts.stderrErrors > 0, `the scenario really broke stderr (${counts.stderrErrors ?? "no"} write errors seen)`);
+    check(counts.uncaught === 0, `a closed stderr raises no uncaught exceptions (saw ${counts.uncaught ?? "no report"})`);
+    check(servedSearch, "the server keeps answering after its stderr closes");
+    check(exitCode === 0, `closing stdin still ends the server cleanly (exit ${exitCode})`);
+  }
+
+  // ── Parallel sessions must not lose each other's writes ───────────────────
+  //
+  // Each session is its own process, so the in-process write queue cannot order
+  // them. Three servers appending to one note with the same expected_mtime all
+  // reported success while the later writes erased the earlier ones: 32 of 89
+  // acknowledged appends lost. With the per-note lease one writer wins each
+  // round and the others get a retryable CONFLICT. Run with OIL_WRITE_LOCK=off
+  // to watch this scenario fail.
+  {
+    const raceVault = join(tempRoot, "race-vault");
+    await mkdir(raceVault, { recursive: true });
+    const shared = "Shared.md";
+    const other = "Other.md";
+    for (const name of [shared, other]) {
+      await writeFile(join(raceVault, name), `# ${name}\n\n## Log\n\n- start\n`, "utf-8");
+    }
+
+    const RACE_SESSIONS = 3;
+    const RACE_ROUNDS = 12;
+    const racers = [];
+    try {
+      for (let i = 0; i < RACE_SESSIONS; i++) {
+        const transport = new StdioClientTransport({
+          command: process.execPath,
+          args: [entry],
+          cwd: tempRoot,
+          env: {
+            ...process.env,
+            OBSIDIAN_VAULT_PATH: raceVault,
+            OIL_SEMANTIC: "off",
+            OIL_LOCK_DIR: join(tempRoot, "locks"),
+          },
+          stderr: "ignore",
+        });
+        const client = new Client({ name: `oil-race-${i}`, version: "1.0.0" });
+        await client.connect(transport);
+        racers.push({ client, transport });
+      }
+      await Promise.all(racers.map(({ client }) => waitForReady(client)));
+
+      const append = (client, path, content, expected_mtime) =>
+        callJson(client, "atomic_append", { path, heading: "Log", content, expected_mtime });
+      const mtimeOf = async (path) =>
+        (await callJson(racers[0].client, "get_note_metadata", { path })).mtime_ms;
+
+      const acknowledged = [];
+      let singleWinnerRounds = 0;
+      let conflicts = 0;
+      for (let round = 0; round < RACE_ROUNDS; round++) {
+        const expected = await mtimeOf(shared);
+        const results = await Promise.all(
+          racers.map(async ({ client }, i) => {
+            const line = `- race round-${round} session-${i}`;
+            return { line, res: await append(client, shared, line, expected) };
+          }),
+        );
+        const winners = results.filter(({ res }) => res.status === "executed");
+        conflicts += results.filter(({ res }) => res.error_code === "CONFLICT").length;
+        if (winners.length === 1) singleWinnerRounds++;
+        acknowledged.push(...winners.map(({ line }) => line));
+      }
+      const finalLines = new Set((await readFile(join(raceVault, shared), "utf-8")).split(/\r?\n/));
+      const lost = acknowledged.filter((line) => !finalLines.has(line));
+      check(
+        lost.length === 0,
+        `parallel sessions lose no acknowledged write (${lost.length} of ${acknowledged.length} lost)`,
+      );
+      check(
+        singleWinnerRounds === RACE_ROUNDS,
+        `one writer wins each stale-mtime round (${singleWinnerRounds}/${RACE_ROUNDS}), ` +
+          `the rest get CONFLICT (${conflicts})`,
+      );
+
+      // The lease is per note: writes to different notes proceed side by side.
+      const [sharedMtime, otherMtime] = await Promise.all([mtimeOf(shared), mtimeOf(other)]);
+      const [a, b] = await Promise.all([
+        append(racers[1].client, shared, "- side by side A", sharedMtime),
+        append(racers[2].client, other, "- side by side B", otherMtime),
+      ]);
+      check(
+        a.status === "executed" && b.status === "executed",
+        "parallel writes to different notes both succeed",
+      );
+    } finally {
+      for (const { client, transport } of racers) {
+        await client.close().catch(() => undefined);
+        await transport.close().catch(() => undefined);
+      }
+    }
   }
 
   console.log("");

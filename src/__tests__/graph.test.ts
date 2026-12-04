@@ -3,9 +3,16 @@
  */
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { GraphIndex } from "../graph.js";
+import { listAllNotes } from "../vault.js";
 import { mkdtemp, rm, mkdir, writeFile, readFile, unlink, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+
+// Passes through; a test can pause one listing to land a write mid-walk.
+vi.mock("../vault.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../vault.js")>();
+  return { ...actual, listAllNotes: vi.fn(actual.listAllNotes) };
+});
 
 let tempDir: string;
 let vaultRoot: string;
@@ -569,6 +576,28 @@ describe("GraphIndex — persistence", () => {
     const loaded = await graph.loadFromDisk("_nonexistent.json");
     expect(loaded).toBe(false);
   });
+
+  it("never overwrites the persisted index while unloaded, and loads it back", async () => {
+    const graph = new GraphIndex(vaultRoot);
+    await graph.build();
+    await graph.saveToDisk("_oil-graph-unload.json");
+    const count = graph.nodeCount;
+    const before = graph.version;
+
+    graph.unload();
+    expect(graph.unloaded).toBe(true);
+    expect(graph.nodeCount).toBe(0);
+    expect(graph.version).toBeGreaterThan(before);
+    // An emptied graph written out would cost every session a full rebuild.
+    await graph.saveToDisk("_oil-graph-unload.json");
+    expect(await graph.flush("_oil-graph-unload.json")).toBe(false);
+
+    expect(await graph.loadFromDisk("_oil-graph-unload.json")).toBe(true);
+    expect(graph.unloaded).toBe(false);
+    expect(graph.nodeCount).toBe(count);
+
+    await unlink(join(vaultRoot, "_oil-graph-unload.json"));
+  });
 });
 
 describe("GraphIndex — incremental startup", () => {
@@ -680,6 +709,143 @@ describe("GraphIndex — incremental startup", () => {
       graph.buildIncremental(join("no-such-dir", "graph.json")),
     ).rejects.toThrow();
     expect(graph.building).toBe(false);
+  });
+});
+
+describe("GraphIndex — notes changed during an incremental pass or a save", () => {
+  let dir: string;
+  let vault: string;
+  const INDEX = "_oil-graph.json";
+
+  /** Pause the next vault listing after it has walked the folders. */
+  function holdNextListing() {
+    const real = vi.mocked(listAllNotes).getMockImplementation()!;
+    let reached!: () => void;
+    const listed = new Promise<void>((r) => (reached = r));
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    vi.mocked(listAllNotes).mockImplementationOnce(async (vaultPath) => {
+      const notes = await real(vaultPath);
+      reached();
+      await gate;
+      return notes;
+    });
+    return { listed, release };
+  }
+
+  /** Pause the first read of `path` after it has read the file. */
+  function holdNextRead(graph: GraphIndex, path: string) {
+    const target = graph as unknown as { readNote(notePath: string): Promise<unknown> };
+    const real = target.readNote.bind(graph);
+    let reached!: () => void;
+    const read = new Promise<void>((r) => (reached = r));
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let held = false;
+    target.readNote = async (notePath) => {
+      const note = await real(notePath);
+      if (!held && notePath === path) {
+        held = true;
+        reached();
+        await gate;
+      }
+      return note;
+    };
+    return { read, release };
+  }
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "oil-race-"));
+    vault = join(dir, "vault");
+    await mkdir(vault, { recursive: true });
+    await writeFile(join(vault, "A.md"), "# A\n\n[[B]]\n", "utf-8");
+    await writeFile(join(vault, "B.md"), "# B\n", "utf-8");
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("keeps a note written while the walk was listing the vault, and still saves it", async () => {
+    const graph = new GraphIndex(vault);
+    await graph.build();
+    await graph.saveToDisk(INDEX);
+
+    const { listed, release } = holdNextListing();
+    const pass = graph.buildIncremental(INDEX);
+    await listed;
+    await writeFile(join(vault, "C.md"), "# C\n\n[[A]]\n", "utf-8");
+    await graph.updateNote("C.md");
+    release();
+    await pass;
+
+    expect(graph.getNode("C.md")).toBeDefined();
+    expect(graph.dirty).toBe(true);
+    expect(await graph.flush(INDEX)).toBe(true);
+    const reloaded = new GraphIndex(vault);
+    expect(await reloaded.loadFromDisk(INDEX)).toBe(true);
+    expect(reloaded.getNode("C.md")).toBeDefined();
+  });
+
+  it("keeps a note written during the walk even when the change log overflowed", async () => {
+    const limits = GraphIndex as unknown as { MUTATION_LOG_LIMIT: number };
+    const limit = limits.MUTATION_LOG_LIMIT;
+    limits.MUTATION_LOG_LIMIT = 1;
+    try {
+      const graph = new GraphIndex(vault);
+      await graph.build();
+      await graph.saveToDisk(INDEX);
+
+      const { listed, release } = holdNextListing();
+      const pass = graph.buildIncremental(INDEX);
+      await listed;
+      await writeFile(join(vault, "C.md"), "# C\n", "utf-8");
+      await graph.updateNote("C.md");
+      // A second change pushes the walk's start out of the one-entry log.
+      await graph.updateNote("A.md");
+      release();
+      await pass;
+
+      expect(graph.getNode("C.md")).toBeDefined();
+    } finally {
+      limits.MUTATION_LOG_LIMIT = limit;
+    }
+  });
+
+  it("does not overwrite a note updated while its batch was being read", async () => {
+    const graph = new GraphIndex(vault);
+    await graph.build();
+    await graph.saveToDisk(INDEX);
+
+    const bPath = join(vault, "B.md");
+    await writeFile(bPath, "# B one\n", "utf-8");
+    const later = new Date(Date.now() + 60_000);
+    await utimes(bPath, later, later);
+
+    const { read, release } = holdNextRead(graph, "B.md");
+    const pass = graph.buildIncremental(INDEX);
+    await read;
+    await writeFile(bPath, "# B two\n", "utf-8");
+    await graph.updateNote("B.md");
+    release();
+    await pass;
+
+    expect(graph.getNode("B.md")!.title).toBe("B two");
+  });
+
+  it("stays dirty when a note changes while the index is being saved", async () => {
+    const graph = new GraphIndex(vault);
+    await graph.build();
+
+    const saving = graph.saveToDisk(INDEX);
+    graph.removeNote("B.md");
+    await saving;
+
+    expect(graph.dirty).toBe(true);
+    expect(await graph.flush(INDEX)).toBe(true);
+    const reloaded = new GraphIndex(vault);
+    expect(await reloaded.loadFromDisk(INDEX)).toBe(true);
+    expect(reloaded.getNode("B.md")).toBeUndefined();
   });
 });
 
