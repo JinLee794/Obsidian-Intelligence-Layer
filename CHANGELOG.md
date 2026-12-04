@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.10.0] - 2026-12-04
 
 ### Added
 
@@ -17,9 +17,17 @@ All notable changes to this project will be documented in this file.
   relay restarts it and replays `initialize`. It exits
   `OIL_SHARED_IDLE_SECONDS` (default 120) after its last session closes.
   `get_health.sharing` reports the pid, session id and session count.
+  Sessions that connect while it is starting wait for it. A session that sends
+  a message over 10 MB is disconnected without affecting the others, and a
+  cancelled request no longer stays in the relay's pending table. On Linux and
+  macOS, when two sessions find a dead shared process's socket at once, only
+  one replaces it. The shared process gets the session's resolved vault path
+  and heap flags, but not its debugger flags.
   In-process tests show 3 sessions sharing one load (1 hydration, same pid)
-  and 0 lost writes across sessions. The spawned multi-process path has not
-  been measured yet. Off by default.
+  and 0 lost writes across sessions. Observed on Windows with a 1,396-note
+  vault: 6 sessions shared one process, with one load from disk, no full build
+  and one watcher. Together they used 387 MB private memory, where each
+  standalone server used about 155 MB. Off by default.
 
 ### Changed
 
@@ -47,7 +55,10 @@ All notable changes to this project will be documented in this file.
   drops its loaded graph, search indexes, vectors and watcher. The saved
   `_oil-graph.json` and `_oil-vectors.json` are kept, and the next vault call
   reloads them. `get_health` does not reload. A release waits for in-flight
-  calls, index builds, embedding runs and watcher flushes. Measured on a
+  calls, index builds and embedding runs. It then stops the archive schedule,
+  embedding and the watcher, and waits for background work, the current
+  watcher batch and the graph save before dropping anything. An embedding run
+  that overlaps a release is discarded, not saved. Measured on a
   2,181-note synthetic vault with the same steps run by hand: heap fell from
   50 MB to 8 MB, and reloading took 1.3–1.5 s. RSS fell less (184 MB to
   164 MB after a forced collection) because V8 keeps freed pages. `0` or `off`
@@ -76,7 +87,8 @@ All notable changes to this project will be documented in this file.
   now holds a per-note lease shared by every server, including the
   `expected_mtime` check. Writes to different notes still run in parallel. A
   writer that waits more than 10 s gets a retryable `CONFLICT`. Leases held by
-  a dead process, or older than 30 s, are taken over. `OIL_WRITE_LOCK=off`
+  a dead process, or older than 30 s, are taken over, by one waiter at a time.
+  `OIL_WRITE_LOCK=off`
   falls back to the in-process queue only. Observed with 3 servers over 32
   rounds: before, 32 of 89 acknowledged writes were lost. After, 0 were lost,
   with exactly one write accepted per round and the rest getting `CONFLICT`.
@@ -110,6 +122,29 @@ All notable changes to this project will be documented in this file.
   `get_health.watcher.released_dead_watches`, `last_released_watch` and
   `last_error`. Observed on real servers: 111% → 0% of a core after a legacy
   folder delete, and 110% → 0% after a vault-root delete.
+- **The graph index no longer drops notes changed during an update or a
+  save.** The startup pass removed every indexed note missing from its vault
+  listing, so a note created while the listing ran was removed again. A note
+  edited while its batch was being read could be overwritten by the older
+  copy. A save marked the index clean even when a note changed during the
+  write, so the shutdown flush skipped it. Loading on first use and idle
+  release made this more likely: in a replay of 191 recorded sessions, 14–20
+  sessions had up to 5 notes missing from the index until a later pass healed
+  it, against 3–6 before this release. Note files were never lost. The pass
+  now leaves alone any note changed since it started. It skips its removals
+  when the change log no longer reaches back that far. A save leaves the index
+  dirty if a note changed during it. Before the fix, deterministic repros lost
+  the note in 10 of 10 runs for a write during the listing, and 6–7 of 10 for
+  a write during a save. Regression tests cover the listing, the batch read,
+  an overflowed change log and the save.
+
+### Known issues
+
+- **Several users on one Linux machine share a lock folder.** The default,
+  `/tmp/oil-locks`, belongs to whoever runs OIL first, so other users' servers
+  usually can't create leases or shared sockets there. They fall back to
+  in-process write locking and serve each session on their own. Set
+  `OIL_LOCK_DIR` to a folder of your own.
 
 ## [0.9.5] - 2026-10-29
 
