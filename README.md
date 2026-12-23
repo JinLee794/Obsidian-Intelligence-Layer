@@ -110,7 +110,7 @@ To add OIL without the plugin, for example in another MCP client, install it
 once and point `node` straight at the bundle:
 
 ```bash
-npm install -g @mcaps-microsoft/obsidian-intelligence-layer@0.9.5
+npm install -g @mcaps-microsoft/obsidian-intelligence-layer@0.10.1
 npm root -g    # prints the folder that replaces <npm root -g> below
 ```
 
@@ -284,7 +284,7 @@ At runtime, `get_health` reports the tier's live state (`disabled`, `cold`, `ind
       "command": "npx",
       "args": [
         "-y",
-        "--package=@mcaps-microsoft/obsidian-intelligence-layer@0.9.5",
+        "--package=@mcaps-microsoft/obsidian-intelligence-layer@0.10.1",
         "--",
         "obsidian-intelligence-layer",
         "mcp"
