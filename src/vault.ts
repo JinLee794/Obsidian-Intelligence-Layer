@@ -6,7 +6,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join, relative, resolve, extname, basename, dirname, isAbsolute } from "node:path";
-import matter from "gray-matter";
+import matter from "./matter.js";
 import type {
   NoteFrontmatter,
   NoteRef,
