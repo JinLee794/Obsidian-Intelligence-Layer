@@ -4,7 +4,6 @@
  */
 
 import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { GraphIndex } from "../graph.js";

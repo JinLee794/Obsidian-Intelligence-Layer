@@ -14,21 +14,18 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { GraphIndex } from "../graph.js";
-import { loadConfig } from "../config.js";
 import { cascadeSearch, invalidateSearchIndex, fuzzySearch } from "../search.js";
 import { setupHarness, FIXTURE_VAULT, type MockMcpServer } from "./harness.js";
 import { generateVault } from "../../bench/fixtures/generate-vault.js";
-import type { OilConfig } from "../types.js";
 
 /** Wall-clock ceilings are only meaningful on an idle machine. */
 const describePerf = process.env.OIL_PERF === "1" ? describe : describe.skip;
 
 let server: MockMcpServer;
 let graph: GraphIndex;
-let config: OilConfig;
 
 beforeAll(async () => {
-  ({ server, graph, config } = await setupHarness());
+  ({ server, graph } = await setupHarness());
 });
 
 // ── Helper ──────────────────────────────────────────────────────────────────
@@ -143,7 +140,6 @@ describePerf("Scaling regression", () => {
     const vaultPath = `${dir}/vault`;
     await generateVault({ noteCount, outputDir: vaultPath });
 
-    const cfg = await loadConfig(vaultPath);
     const g = new GraphIndex(vaultPath);
 
     const buildT0 = performance.now();
@@ -181,9 +177,6 @@ describePerf("Scaling regression", () => {
       const large = await buildAndTimeSearch(2000);
       largeDir = large.dir;
     }
-
-    const smallCfg = await loadConfig(`${smallDir}/vault`);
-    const largeCfg = await loadConfig(`${largeDir}/vault`);
 
     const smallBuild = await medianMs(async () => {
       const g = new GraphIndex(`${smallDir}/vault`);

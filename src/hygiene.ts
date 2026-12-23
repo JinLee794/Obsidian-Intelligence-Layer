@@ -5,7 +5,6 @@
  */
 
 import { stat } from "node:fs/promises";
-import { join } from "node:path";
 import type { GraphIndex } from "./graph.js";
 import type { SessionCache } from "./cache.js";
 import type {
@@ -17,11 +16,7 @@ import type {
 } from "./types.js";
 import {
   readNote,
-  parseOpportunities,
-  parseMilestones,
-  parseTeam,
   securePath,
-  listFolder,
   resolveCustomerPath,
   readOpportunityNotes,
   readMilestoneNotes,
@@ -41,7 +36,6 @@ const STALE_THRESHOLD_DAYS = 30;
  */
 export async function checkCustomerFreshness(
   vaultPath: string,
-  graph: GraphIndex,
   config: OilConfig,
   cache: SessionCache,
   customerName: string,
@@ -169,14 +163,14 @@ export async function checkVaultHealth(
   const customers: CustomerFreshness[] = [];
   for (const name of targetNames) {
     const freshness = await checkCustomerFreshness(
-      vaultPath, graph, config, cache, name,
+      vaultPath, config, cache, name,
     );
     customers.push(freshness);
   }
 
   // Find orphaned meetings (meetings not linked to any tracked customer)
   const orphanedMeetings = await findOrphanedMeetings(
-    vaultPath, graph, config, cache, customerNames,
+    graph, config, customerNames,
   );
 
   // Detect structural issues (flat-layout customers, misplaced entities)
@@ -234,10 +228,8 @@ function findStaleEntries(insightsSection: string): StaleEntry[] {
  * Find meeting notes that don't reference any tracked customer.
  */
 async function findOrphanedMeetings(
-  vaultPath: string,
   graph: GraphIndex,
   config: OilConfig,
-  cache: SessionCache,
   customerNames: string[],
 ): Promise<string[]> {
   const meetingNotes = graph.getNotesByFolder(config.schema.meetingsRoot);

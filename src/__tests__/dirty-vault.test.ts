@@ -12,7 +12,6 @@ import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { GraphIndex } from "../graph.js";
-import { DEFAULT_CONFIG } from "../config.js";
 import { cascadeSearch, invalidateSearchIndex } from "../search.js";
 import { listAllNotes, readNote } from "../vault.js";
 

@@ -19,7 +19,7 @@ import { z } from "zod";
 import { readAliases, type GraphIndex } from "../graph.js";
 import type { SessionCache } from "../cache.js";
 import type { OilConfig, CustomerContext, NoteRef, ActionItem } from "../types.js";
-import { errorCodeFromUnknown, errorResponse, jsonResponse, noteRef } from "../tool-responses.js";
+import { errorCodeFromUnknown, errorResponse, jsonResponse } from "../tool-responses.js";
 import { validateCustomerName, validationError } from "../validation.js";
 import { normalizeValue } from "../frontmatter.js";
 import {

@@ -1,0 +1,38 @@
+# Known-vulnerable dependencies.
+#
+# Kept apart from CI on purpose. An advisory can appear at any time without a
+# change here, and it must not block an unrelated fix, least of all a security
+# release. A pull request answers only for the dependencies it adds or changes;
+# the weekly audit covers everything already in the tree.
+name: Dependency security
+
+on:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Review changed dependencies
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+  audit:
+    name: Audit all dependencies
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm audit --audit-level=high

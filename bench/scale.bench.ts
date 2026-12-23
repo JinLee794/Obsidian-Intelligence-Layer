@@ -13,7 +13,7 @@
  *   OBSIDIAN_VAULT_PATH=~/my-vault npx vitest bench bench/scale.bench.ts
  */
 
-import { describe, bench, beforeAll, afterAll, expect } from "vitest";
+import { describe, bench, beforeAll, afterAll } from "vitest";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

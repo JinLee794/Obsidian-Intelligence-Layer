@@ -912,13 +912,15 @@ Every tool response minimizes tokens while maximizing usability:
 npm install           # Install dependencies
 npm run build         # Compile TypeScript → dist/
 npm run dev           # Watch mode (recompiles on change)
-npm run lint          # Type-check without emitting
+npm run lint          # Type-check, and fail on unused code
 npm start             # Run the server (needs OBSIDIAN_VAULT_PATH)
 npm test              # Run the vitest suite
 npm run test:perf     # Wall-clock latency ceilings (run on an idle machine)
 npm run test:package  # Pack, install, and smoke-test the release artifact
+npm run test:security # Attack the built server with a hostile vault
+npm run check:code-safety # List everything in the bundle that can execute code
 npm run test:ux       # Install the tarball and check the setup experience
-npm run check:release # lint + test + package smoke (runs on publish)
+npm run check:release # Every gate above plus startup and runtime checks (runs on publish)
 npm run bench         # Run benchmark suite (vitest bench)
 npm run bench:watch   # Benchmarks in watch mode
 npm run bench:check   # Compare benchmarks against bench/baseline.json
@@ -938,6 +940,24 @@ node bench/rebuild-cost.mjs [notes]     # Index update overhead after a single e
 node bench/tier-breakdown.mjs [notes]   # Per-tier query cost by query length
 node bench/ranking-strategies.mjs       # Compare fusion policies on one set of candidates
 ```
+
+### Security checks
+
+Treat everything in a vault as untrusted. Notes arrive by sync and sharing, and
+agents save what they read in mail and web pages. These gates run on every pull
+request, and again before anything is published:
+
+| Check | Fails when |
+|---|---|
+| `npm run test:security` | A note can execute code, a tool can leave the vault, or one note can stop the index from saving or stall the server. Runs against the built server over stdio. |
+| `npm run check:code-safety` | The bundle contains an `eval`, `new Function`, `child_process` or `vm` that is not on the reviewed list, code parses frontmatter without going through `src/matter.ts`, or the lockfile points anywhere but the public npm registry. |
+| `npm run lint` | There is a type error, or an unused import, variable or parameter. |
+| Dependency security workflow | A pull request adds a dependency with a high or critical advisory. A weekly run audits the whole tree. |
+
+When you add a tool that takes a path, or a new place that parses note text, add
+its attack to `scripts/security-contract.mjs`. To confirm that a new check really
+catches the problem, run it against an older build:
+`node scripts/security-contract.mjs --bundle=<old>/bundle/cli.js`.
 
 ### Measuring retrieval quality
 

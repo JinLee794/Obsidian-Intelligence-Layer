@@ -10,7 +10,6 @@
 
 import { describe, it, expect, beforeAll } from "vitest";
 import { setupHarness, type MockMcpServer } from "./harness.js";
-import type { OilConfig } from "../types.js";
 
 // ── Token budget derivation ─────────────────────────────────────────────────
 // Anthropic / OpenAI average ≈ 4 chars per token.

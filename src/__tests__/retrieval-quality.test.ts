@@ -33,11 +33,6 @@ function rankOf(results: { path: string }[], target: string): number {
   return results.findIndex((r) => r.path === target);
 }
 
-/** Return 0-based rank of first result whose path starts with `prefix`. */
-function firstRankInFolder(results: { path: string }[], prefix: string): number {
-  return results.findIndex((r) => r.path.startsWith(prefix));
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // Rank-position ceilings — the primary note is at or above this rank
 // ═══════════════════════════════════════════════════════════════════════════════
