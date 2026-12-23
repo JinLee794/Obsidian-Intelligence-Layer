@@ -321,3 +321,36 @@ describe("Canonical-equivalent customer context", () => {
     expect((await context("New Fresh Alias")).error_code).toBe("NOT_FOUND");
   });
 });
+
+describe("customer data written without quotes", () => {
+  it("resolves a numeric TPID and keeps typed dates and numbers", async () => {
+    const recent = new Date(Date.now() - 5 * 86_400_000).toISOString().slice(0, 10);
+    await put("Customers/Unquoted/Unquoted.md", "---\ntpid: 300400\n---\n# Unquoted\n");
+    await put(
+      "Customers/Unquoted/milestones/M1.md",
+      "---\nid: ms-1\nnumber: 7001\nmilestonedate: 2026-12-20\n---\n# M1\n",
+    );
+    await put("Meetings/Unquoted recent.md", `---\ncustomer: Unquoted\ndate: ${recent}\n---\n# Recent\n`);
+    await put("Meetings/Unquoted old.md", "---\ncustomer: Unquoted\ndate: 2019-01-01\n---\n# Old\n");
+    await harness.graph.updateNotes([
+      "Customers/Unquoted/Unquoted.md",
+      "Meetings/Unquoted recent.md",
+      "Meetings/Unquoted old.md",
+    ]);
+
+    const result = await context("300400");
+    expect(result.customer).toBe("Unquoted");
+    expect(result.milestones).toEqual([
+      expect.objectContaining({ id: "ms-1", number: "7001", milestonedate: "2026-12-20" }),
+    ]);
+    // A Date was not a string, so the lookback filter let every meeting through.
+    expect(result.recentMeetings.map((m: { path: string }) => m.path)).toEqual([
+      "Meetings/Unquoted recent.md",
+    ]);
+
+    const { prefetch } = await harness.server.callToolJson("prepare_crm_prefetch", {
+      customers: ["Unquoted"],
+    });
+    expect(prefetch[0].odata_hints.tpid_filter).toBe("msp_mstopparentid eq '300400'");
+  });
+});

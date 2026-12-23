@@ -6,7 +6,7 @@ import { queryNotes } from "../query.js";
 import { GraphIndex } from "../graph.js";
 import { DEFAULT_CONFIG } from "../config.js";
 import type { OilConfig } from "../types.js";
-import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -235,5 +235,59 @@ describe("queryNotes — folder predicate in where", () => {
     });
     expect(results.length).toBe(1);
     expect(results[0].title).toBe("Alice");
+  });
+});
+
+// YAML types unquoted dates and numbers, and the persisted index turns a Date
+// into an ISO string, so these answers used to depend on how the note was
+// written and on whether the server had restarted since.
+describe("queryNotes — values written without quotes", () => {
+  const INDEX = "_typed-graph.json";
+  let typedVault: string;
+  const graphs: Array<[string, GraphIndex]> = [];
+
+  beforeAll(async () => {
+    typedVault = join(tempDir, "typed");
+    await mkdir(typedVault, { recursive: true });
+    await writeFile(
+      join(typedVault, "Typed.md"),
+      "---\ndate: 2026-12-01\nstarted: 2026-12-01T09:30:00Z\npriority: 3\nopportunityId: opp-1\nreviews: [{ on: 2026-11-30 }]\n---\n# Typed\n",
+      "utf-8",
+    );
+    const built = new GraphIndex(typedVault);
+    await built.build();
+    await built.saveToDisk(INDEX);
+    const reloaded = new GraphIndex(typedVault);
+    await reloaded.loadFromDisk(INDEX);
+
+    // What 0.10.0 and earlier left on disk.
+    const saved = JSON.parse(await readFile(join(typedVault, INDEX), "utf-8"));
+    saved.nodes[0].frontmatter.date = "2026-12-01T00:00:00.000Z";
+    await writeFile(join(typedVault, "_old-graph.json"), JSON.stringify(saved), "utf-8");
+    const older = new GraphIndex(typedVault);
+    await older.loadFromDisk("_old-graph.json");
+
+    graphs.push(["built", built], ["reloaded", reloaded], ["saved by 0.10.0", older]);
+  });
+
+  it.each([
+    [{ date: "2026-12-01" }],
+    [{ started: "2026-12-01T09:30:00.000Z" }],
+    [{ "reviews.on": "2026-11-30" }],
+    [{ priority: 3 }],
+    [{ priority: "3" }],
+    // query_frontmatter lists this key in lowercase.
+    [{ opportunityid: "opp-1" }],
+  ])("matches %j before and after a restart", (where) => {
+    for (const [state, g] of graphs) {
+      expect(queryNotes(g, config, { where }), state).toHaveLength(1);
+    }
+  });
+
+  it("still rejects a different value", () => {
+    for (const [, g] of graphs) {
+      expect(queryNotes(g, config, { where: { date: "2026-12-02" } })).toHaveLength(0);
+      expect(queryNotes(g, config, { where: { priority: "33" } })).toHaveLength(0);
+    }
   });
 });

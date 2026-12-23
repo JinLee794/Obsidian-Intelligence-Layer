@@ -37,7 +37,7 @@ Keep deterministic structure in OIL, and keep preference-heavy judgment in the s
 - Prefer `atomic_append` when updating an existing heading.
 - Use `atomic_replace` only when a full-note rewrite is necessary.
 - Use `create_note` only for absent files.
-- If a write returns `error_code: "CONFLICT"`, re-read fresh state before retrying.
+- If a write returns `error_code: "CONFLICT"`, re-read fresh state before retrying. If it lists `occurrences`, the heading repeats in the note: retry with the `occurrence` you mean.
 
 ### 4. Match policy to workload
 

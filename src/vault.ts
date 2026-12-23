@@ -6,7 +6,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join, relative, resolve, extname, basename, dirname, isAbsolute } from "node:path";
-import parseFrontmatter from "./matter.js";
 import type {
   NoteFrontmatter,
   NoteRef,
@@ -16,6 +15,8 @@ import type {
   TeamMember,
   OilConfig,
 } from "./types.js";
+import { bodyOffset, parseMarkdown, scalarText, type ParsedMarkdown } from "./frontmatter.js";
+import { findSections } from "./sections.js";
 
 // ─── Path Security ────────────────────────────────────────────────────────────
 
@@ -148,8 +149,7 @@ export async function readNote(
 export function parseNote(notePath: string, raw: string): ParsedNote {
   // Normalize line endings before anything else — every downstream parser
   // splits on "\n" and uses `.`-based regexes that cannot match "\r".
-  const { data: frontmatter, content: rawContent } = parseFrontmatter(normalizeLineEndings(raw));
-  const content = normalizeLineEndings(rawContent);
+  const { data: frontmatter, content } = parseLenient(normalizeLineEndings(raw));
   const title = extractTitle(notePath, content);
   const sections = parseSections(content);
   const wikilinks = extractWikilinks(content);
@@ -167,6 +167,18 @@ export function parseNote(notePath: string, raw: string): ParsedNote {
 }
 
 /**
+ * A note whose frontmatter is malformed must still be readable: repairing it
+ * takes its body and mtime, and refusing both would leave no way to fix it.
+ */
+function parseLenient(text: string): ParsedMarkdown {
+  try {
+    return parseMarkdown(text);
+  } catch {
+    return { data: {}, content: text.slice(bodyOffset(text)) };
+  }
+}
+
+/**
  * Derive a note title: first H1 heading, then filename.
  */
 function extractTitle(notePath: string, content: string): string {
@@ -178,30 +190,17 @@ function extractTitle(notePath: string, content: string): string {
 /**
  * Parse markdown into heading → content sections.
  * Returns a Map of "## Heading" → content beneath it.
+ *
+ * Where a heading repeats, the first one is kept: that is what `[[note#heading]]`
+ * opens in Obsidian and what the write path edits. `findSections` lists them all.
  */
 export function parseSections(content: string): Map<string, string> {
+  const text = normalizeLineEndings(content);
   const sections = new Map<string, string>();
-  const lines = splitLines(content);
-  let currentHeading = "";
-  let currentContent: string[] = [];
-
-  for (const line of lines) {
-    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
-    if (headingMatch) {
-      if (currentHeading) {
-        sections.set(currentHeading, currentContent.join("\n").trim());
-      }
-      currentHeading = headingMatch[2].trim();
-      currentContent = [];
-    } else {
-      currentContent.push(line);
-    }
+  for (const section of findSections(text)) {
+    if (sections.has(section.heading)) continue;
+    sections.set(section.heading, text.slice(section.bodyStart, section.bodyEnd).trim());
   }
-  // Capture last section
-  if (currentHeading) {
-    sections.set(currentHeading, currentContent.join("\n").trim());
-  }
-
   return sections;
 }
 
@@ -647,10 +646,7 @@ export function resolveCustomerByTpid(
     const node = graph.getNode(ref.path);
     if (!node) continue;
     const noteTpid = node.frontmatter[config.frontmatterSchema.tpidField];
-    if (
-      typeof noteTpid === "string" &&
-      noteTpid.replace(/^"|"$/g, "").trim() === tpid.trim()
-    ) {
+    if (scalarText(noteTpid)?.replace(/^"|"$/g, "").trim() === tpid.trim()) {
       return customerNameFromPath(ref.path, config);
     }
   }
@@ -707,6 +703,15 @@ export async function listCustomerEntities(
   return notes;
 }
 
+/** The first of these frontmatter fields that holds text or a number, as text. */
+function firstText(note: ParsedNote, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const text = scalarText(note.frontmatter[key]);
+    if (text !== undefined) return text;
+  }
+  return undefined;
+}
+
 /**
  * Read opportunity entity notes from the customer's opportunities/ subdirectory.
  * Falls back to section parsing from the customer file if no sub-notes exist.
@@ -723,28 +728,12 @@ export async function readOpportunityNotes(
   if (entityNotes.length > 0) {
     return entityNotes.map((note) => ({
       name: resolveEntityName(note, config),
-      guid: typeof note.frontmatter.opportunityId === "string"
-        ? note.frontmatter.opportunityId
-        : typeof note.frontmatter.guid === "string"
-          ? note.frontmatter.guid
-          : typeof note.frontmatter.opportunityid === "string"
-            ? note.frontmatter.opportunityid
-            : undefined,
-      status: typeof note.frontmatter.status === "string"
-        ? note.frontmatter.status
-        : undefined,
-      stage: typeof note.frontmatter.stage === "string"
-        ? note.frontmatter.stage
-        : undefined,
-      owner: typeof note.frontmatter.owner === "string"
-        ? note.frontmatter.owner
-        : undefined,
-      salesplay: typeof note.frontmatter.salesplay === "string"
-        ? note.frontmatter.salesplay
-        : undefined,
-      last_validated: typeof note.frontmatter.last_validated === "string"
-        ? note.frontmatter.last_validated
-        : undefined,
+      guid: firstText(note, "opportunityId", "guid", "opportunityid"),
+      status: firstText(note, "status"),
+      stage: firstText(note, "stage"),
+      owner: firstText(note, "owner"),
+      salesplay: firstText(note, "salesplay"),
+      last_validated: firstText(note, "last_validated"),
     }));
   }
 
@@ -774,34 +763,12 @@ export async function readMilestoneNotes(
   if (entityNotes.length > 0) {
     return entityNotes.map((note) => ({
       name: resolveEntityName(note, config),
-      id: typeof note.frontmatter.milestoneId === "string"
-        ? note.frontmatter.milestoneId
-        : typeof note.frontmatter.milestoneid === "string"
-          ? note.frontmatter.milestoneid
-          : typeof note.frontmatter.id === "string"
-            ? note.frontmatter.id
-            : undefined,
-      number: typeof note.frontmatter.milestoneNumber === "string"
-        ? note.frontmatter.milestoneNumber
-        : typeof note.frontmatter.number === "string"
-          ? note.frontmatter.number
-          : typeof note.frontmatter.milestone_number === "string"
-            ? note.frontmatter.milestone_number
-            : undefined,
-      status: typeof note.frontmatter.status === "string"
-        ? note.frontmatter.status
-        : undefined,
-      milestonedate: typeof note.frontmatter.milestoneDate === "string"
-        ? note.frontmatter.milestoneDate
-        : typeof note.frontmatter.milestonedate === "string"
-          ? note.frontmatter.milestonedate
-          : undefined,
-      owner: typeof note.frontmatter.owner === "string"
-        ? note.frontmatter.owner
-        : undefined,
-      opportunity: typeof note.frontmatter.opportunity === "string"
-        ? note.frontmatter.opportunity
-        : undefined,
+      id: firstText(note, "milestoneId", "milestoneid", "id"),
+      number: firstText(note, "milestoneNumber", "number", "milestone_number"),
+      status: firstText(note, "status"),
+      milestonedate: firstText(note, "milestoneDate", "milestonedate"),
+      owner: firstText(note, "owner"),
+      opportunity: firstText(note, "opportunity"),
     }));
   }
 

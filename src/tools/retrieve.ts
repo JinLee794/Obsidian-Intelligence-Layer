@@ -24,6 +24,7 @@ import { cascadeSearch, semanticSearch, type CascadeHit } from "../search.js";
 import { getSemanticIndex } from "../semantic.js";
 import { queryNotes } from "../query.js";
 import { flattenFrontmatter, normalizeValue } from "../frontmatter.js";
+import { findSections } from "../sections.js";
 
 // ─── Frontmatter Index ────────────────────────────────────────────────────────
 
@@ -348,9 +349,15 @@ export function registerRetrieveTools(
       inputSchema: {
         path: z.string().describe("Note path relative to vault root"),
         heading: z.string().describe("Heading text to extract (without markdown # markers)"),
+        occurrence: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Which one, from 1, when the heading repeats in the note (default: 1)"),
       },
     },
-    async ({ path, heading }) => {
+    async ({ path, heading, occurrence }) => {
       const pathErr = validateVaultPath(path);
       if (pathErr) {
         return validationError(
@@ -366,15 +373,17 @@ export function registerRetrieveTools(
 
       try {
         const parsed = await readNote(vaultPath, path);
-        const section = parsed.sections.get(heading);
+        const matches = findSections(parsed.content).filter((s) => s.heading === heading.trim());
+        const section = matches[(occurrence ?? 1) - 1];
 
         if (section === undefined) {
           const headings = truncateList([...parsed.sections.keys()]);
           return errorResponse(
             "NOT_FOUND",
-            `Section \"${heading}\" not found in ${path}`,
+            `Section \"${heading}\"${matches.length > 0 ? ` (occurrence ${occurrence})` : ""} not found in ${path}`,
             {
               path,
+              ...(matches.length > 0 ? { occurrence_count: matches.length } : {}),
               available_headings: headings.items,
               ...(headings.truncated ? { heading_count: headings.total_count } : {}),
             },
@@ -388,11 +397,18 @@ export function registerRetrieveTools(
         }
 
         const fileStats = await stat(securePath(vaultPath, path));
-        const body = truncateText(section);
+        const body = truncateText(
+          parsed.content.slice(section.bodyStart, section.bodyEnd).trim(),
+        );
 
         return jsonResponse({
           path,
           ...refField(path, heading),
+          // Only when the heading repeats, so the ordinary read pays nothing and
+          // an agent never mistakes one of several sections for the only one.
+          ...(matches.length > 1
+            ? { occurrence: section.occurrence, occurrence_count: matches.length }
+            : {}),
           content: body.text,
           ...(body.truncated
             ? {

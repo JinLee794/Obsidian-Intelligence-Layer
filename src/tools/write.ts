@@ -20,8 +20,22 @@ import {
 } from "../tool-responses.js";
 import { validateVaultPath, validationError } from "../validation.js";
 import { securePath, noteExists, readNote } from "../vault.js";
-import { appendToSection, executeWrite, logWrite, replaceSection } from "../gate.js";
+import {
+  appendToSection,
+  executeWrite,
+  logWrite,
+  replaceSection,
+  type SectionWriteResult,
+} from "../gate.js";
+import type { SectionOccurrence } from "../sections.js";
 import { NoteLockTimeoutError, withNoteLock } from "../note-lock.js";
+
+const occurrenceParam = z
+  .number()
+  .int()
+  .min(1)
+  .optional()
+  .describe("Which one, from 1, when the heading repeats in the note");
 
 /**
  * Register all Write tools on the MCP server.
@@ -68,12 +82,13 @@ export function registerWriteTools(
         path: z.string().describe("Note path within the vault"),
         heading: z.string().describe("Heading to append under"),
         content: z.string().describe("Content to append"),
+        occurrence: occurrenceParam,
         expected_mtime: z
           .number()
           .describe("Expected file modification timestamp in milliseconds (use get_note_metadata.mtime_ms)"),
       },
     },
-    async ({ path, heading, content, expected_mtime }) => {
+    async ({ path, heading, content, occurrence, expected_mtime }) => {
       const pathErr = validateVaultPath(path);
       if (pathErr) {
         return validationError(
@@ -121,7 +136,12 @@ export function registerWriteTools(
             );
           }
 
-          await appendToSection(vaultPath, path, heading, content, "append");
+          const outcome = await appendToSection(
+            vaultPath, path, heading, content, "append", occurrence,
+          );
+          if (outcome.status !== "written") {
+            return await sectionNotWritten(vaultPath, path, heading, occurrence, outcome, "atomic_append");
+          }
           await syncIndexes(path);
 
           const after = await getMtime(vaultPath, path);
@@ -259,12 +279,13 @@ export function registerWriteTools(
         path: z.string().describe("Note path within the vault"),
         heading: z.string().describe("Heading whose body is replaced (without markdown # markers)"),
         content: z.string().describe("Replacement body for the section, excluding the heading line"),
+        occurrence: occurrenceParam,
         expected_mtime: z
           .number()
           .describe("Expected file modification timestamp in milliseconds (use get_note_metadata.mtime_ms)"),
       },
     },
-    async ({ path, heading, content, expected_mtime }) => {
+    async ({ path, heading, content, occurrence, expected_mtime }) => {
       const pathErr = validateVaultPath(path);
       if (pathErr) {
         return validationError(
@@ -314,24 +335,10 @@ export function registerWriteTools(
 
           // Unlike atomic_append, a missing heading is an error rather than a
           // new section: replacing something that is not there is never intent.
-          const replaced = await replaceSection(vaultPath, path, heading, content);
-          if (!replaced) {
-            const parsed = await readNote(vaultPath, path);
-            const headings = truncateList([...parsed.sections.keys()]);
-            return errorResponse(
-              "NOT_FOUND",
-              `Section "${heading}" not found in ${path}`,
-              {
-                path,
-                available_headings: headings.items,
-                ...(headings.truncated ? { heading_count: headings.total_count } : {}),
-              },
-              {
-                retryable: true,
-                suggested_tools: ["atomic_append", "atomic_replace_section"],
-                next_step:
-                  "Pick a heading from available_headings, or use atomic_append which creates the section when it is missing.",
-              },
+          const outcome = await replaceSection(vaultPath, path, heading, content, occurrence);
+          if (outcome.status !== "written") {
+            return await sectionNotWritten(
+              vaultPath, path, heading, occurrence, outcome, "atomic_replace_section",
             );
           }
 
@@ -483,6 +490,48 @@ export function registerWriteTools(
           message: "No log entries for this date.",
         });
       }
+    },
+  );
+}
+
+/** Explain why a section write did not happen. The file is unchanged. */
+async function sectionNotWritten(
+  vaultPath: string,
+  path: string,
+  heading: string,
+  occurrence: number | undefined,
+  outcome: Exclude<SectionWriteResult, { status: "written" }>,
+  tool: string,
+): Promise<ToolResponse> {
+  if (outcome.status === "ambiguous") {
+    const listed = truncateList<SectionOccurrence>(outcome.occurrences);
+    return errorResponse(
+      "CONFLICT",
+      `Heading "${heading}" appears ${listed.total_count} times in ${path}; nothing was written`,
+      { path, heading, occurrence_count: listed.total_count, occurrences: listed.items },
+      {
+        retryable: true,
+        suggested_tools: ["read_note_section", tool],
+        next_step: `Pick the section from occurrences and retry ${tool} with its occurrence number and the same expected_mtime.`,
+      },
+    );
+  }
+
+  const parsed = await readNote(vaultPath, path);
+  const headings = truncateList([...parsed.sections.keys()]);
+  return errorResponse(
+    "NOT_FOUND",
+    `Section "${heading}"${occurrence ? ` (occurrence ${occurrence})` : ""} not found in ${path}`,
+    {
+      path,
+      available_headings: headings.items,
+      ...(headings.truncated ? { heading_count: headings.total_count } : {}),
+    },
+    {
+      retryable: true,
+      suggested_tools: ["atomic_append", "atomic_replace_section"],
+      next_step:
+        "Pick a heading from available_headings, or use atomic_append which creates the section when it is missing.",
     },
   );
 }
