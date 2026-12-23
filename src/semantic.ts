@@ -207,7 +207,7 @@ export function describeError(err: unknown): string {
  * links and timestamps are precisely what the lexical tiers are good at, and in
  * vector space they are noise that crowds out the fields a person would search.
  */
-const NOISE_VALUE = /^(https?:\/\/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-|\d{4}-\d{2}-\d{2}T\d{2}:)/i;
+const NOISE_VALUE = /^(https?:\/\/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-|\d{4}-\d{2}-\d{2}(T\d{2}:|$))/i;
 const NOISE_KEY = /(^|\.)(id|.*id|timestamp|generated|sources|resource|icon|sticker|.*link|.*sync|last_validated|archived(_.*)?|archive_.*)$/i;
 /** Frontmatter share of the budget, so structured notes keep room for prose. */
 const FRONTMATTER_BUDGET = 600;

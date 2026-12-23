@@ -11,6 +11,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import matter from "gray-matter";
 import { GraphIndex } from "../graph.js";
 import { cascadeSearch, invalidateSearchIndex } from "../search.js";
 import { listAllNotes, readNote } from "../vault.js";
@@ -157,8 +158,6 @@ describe("frontmatter formats", () => {
       try {
         await writeFile(
           join(dir, "Note.md"),
-          // The body differs per case: gray-matter caches by content and would
-          // answer a repeat without parsing it.
           `${opening}\n{ title: (globalThis.__oilEvaluated = true) }\n---\n# ${JSON.stringify(opening)}\n`,
           "utf-8",
         );
@@ -173,4 +172,15 @@ describe("frontmatter formats", () => {
       }
     },
   );
+
+  it("can still read a note with malformed frontmatter, so it can be repaired", async () => {
+    const note = await readNote(vaultRoot, "Reference/Broken Frontmatter.md");
+    expect(note.frontmatter).toEqual({});
+    expect([...note.sections.keys()]).toEqual(["Broken Frontmatter"]);
+  });
+
+  it("does not keep every parsed note in gray-matter's global cache", () => {
+    const { cache } = matter as unknown as { cache: Record<string, unknown> };
+    expect(Object.keys(cache)).toHaveLength(0);
+  });
 });

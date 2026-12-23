@@ -241,6 +241,8 @@ console.log(`\nOne ${NOTE_BYTES / 1024} KB note cannot stall the server`);
     "unclosed comments": fill("<!--"),
     "unclosed tasks": `- [ ] ${fill("[[")}`,
     "open parentheses": `- ${fill("(")}`,
+    "unclosed code fences": fill("```js\n"),
+    "thousands of headings": fill("# a\n"),
   };
   const placements = {
     "in the body": (text) => `# T\n\n${text}\n`,
@@ -258,6 +260,7 @@ console.log(`\nOne ${NOTE_BYTES / 1024} KB note cannot stall the server`);
         ["search_vault", { query: "Acme" }],
         ["get_customer_context", { customer: "Acme" }],
         ["check_vault_health", {}],
+        ["read_note_section", { path: "Customers/Acme/Acme.md", heading: "Team" }],
       ]) {
         const { ms } = await server.call(tool, args);
         if (ms > worst.ms) worst = { ms, step: `${tool}, ${where}` };

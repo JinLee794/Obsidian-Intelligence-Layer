@@ -8,7 +8,6 @@
 import { readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, basename, extname } from "node:path";
-import parseFrontmatter from "./matter.js";
 import type {
   BrokenLink,
   GraphNode,
@@ -18,6 +17,7 @@ import type {
   TagCount,
 } from "./types.js";
 import { listAllNotes, extractWikilinks, normalizeWikilinkTarget, normalizeLineEndings } from "./vault.js";
+import { normalizeFrontmatter, parseMarkdown } from "./frontmatter.js";
 import { findConflictCopies, removeFiles, sameMtime, sweepStaleTemps } from "./sidecar-sync.js";
 
 /** Extensions a wikilink may carry and still target an indexed note. */
@@ -375,7 +375,7 @@ export class GraphIndex {
       ]);
       // Normalize CRLF up front — heading/tag regexes below use `.` and `$`,
       // neither of which tolerates a trailing "\r".
-      const { data: frontmatter, content } = parseFrontmatter(normalizeLineEndings(raw));
+      const { data: frontmatter, content } = parseMarkdown(normalizeLineEndings(raw));
 
       return {
         path: notePath,
@@ -385,7 +385,7 @@ export class GraphIndex {
         tags: this.extractTags(frontmatter, content),
         headings: this.extractHeadings(content),
         bodySnippet: content.slice(0, 10_000),
-        frontmatter: frontmatter as Record<string, unknown>,
+        frontmatter,
       };
     } catch {
       // Skip files that can't be read or parsed
@@ -906,7 +906,7 @@ export class GraphIndex {
           tags: pn.tags,
           headings: pn.headings ?? [],
           bodySnippet: pn.bodySnippet ?? "",
-          frontmatter: pn.frontmatter,
+          frontmatter: normalizeFrontmatter(pn.frontmatter),
           outLinks: new Set(rawLinks), // Will be resolved below
           inLinks: new Set(),
         };

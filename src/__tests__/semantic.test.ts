@@ -144,6 +144,24 @@ beforeEach(async () => {
 // ─── Indexing ─────────────────────────────────────────────────────────────────
 
 describe("SemanticIndex — indexing", () => {
+  // Dates came back from the saved index in a different form than from a parse,
+  // which changed the embedded text and re-embedded every dated note.
+  it("does not re-embed a dated note after the index is reloaded", async () => {
+    const dir = await mkdtemp(join(tempDir, "dated-"));
+    await writeFile(join(dir, "Dated.md"), "---\ndate: 2026-12-01\n---\n# Dated\n\nBody.\n", "utf-8");
+    const built = new GraphIndex(dir);
+    await built.build();
+    await built.saveToDisk("_graph.json");
+    const index = new SemanticIndex(dir, makeConfig());
+    await index.refresh(built);
+    expect(stub.embedCalls.flat()).toHaveLength(1);
+
+    const reloaded = new GraphIndex(dir);
+    await reloaded.loadFromDisk("_graph.json");
+    await index.refresh(reloaded);
+    expect(stub.embedCalls.flat()).toHaveLength(1);
+  });
+
   it("embeds every note on first refresh and reports ready", async () => {
     const index = new SemanticIndex(vaultRoot, makeConfig());
     await index.refresh(graph);

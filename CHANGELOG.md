@@ -18,6 +18,39 @@ All notable changes to this project will be documented in this file.
   tooling is updated too, including `vite`, `vitest` and `cross-spawn`. These
   resolve all 22 open Dependabot alerts.
 
+### Fixed
+
+- **Editing a section no longer overwrites a different one.** When a heading
+  repeated in a note, `read_note_section` returned the last one and
+  `atomic_replace_section` replaced the first. Editing what had just been read
+  destroyed the other section and reported `executed`. Reads and writes now
+  share one definition of a section:
+  - `atomic_replace_section` and `atomic_append` return `CONFLICT` for a
+    repeated heading and write nothing. The error lists each `occurrence` with
+    its parent heading and first words. Retry with the new optional
+    `occurrence` parameter.
+  - `read_note_section` returns the first one, as `[[note#heading]]` does in
+    Obsidian, and reports `occurrence_count`.
+  - On a 1,610-note vault, 311 sections in 51 notes could not be read before.
+- **Comments in code blocks are not headings.** A `# comment` line in a fenced
+  block ended the section, so reads were cut short and appends landed inside the
+  code. YAML comments in frontmatter had the same effect on writes.
+- **Unquoted dates and numbers work.** YAML turns `date: 2026-12-01` into a Date
+  and `tpid: 12345678` into a number, and most code expected text.
+  - `query_frontmatter` with `where: { date: ... }` matched nothing. That
+    affected 562 of 602 dated notes on the same vault.
+  - `get_customer_context` ignored `lookback_days` for these notes until the
+    server restarted. It could not find a customer by a numeric TPID, and it
+    dropped milestone dates and numbers.
+  - `prepare_crm_prefetch` left out a numeric TPID.
+  - Dates now read as `YYYY-MM-DD` everywhere, before and after a restart. An
+    existing `_oil-graph.json` is corrected as it loads, with no rebuild.
+- **`where` accepts the keys the tool lists.** `query_frontmatter` lists keys in
+  lowercase, but `where` only matched the original spelling.
+- **Parsed notes are no longer kept in memory forever.** The parser cached the
+  full text of every note version it read. After a full build of the same vault,
+  an idle release freed 3 MB of 36 MB.
+
 ### Added
 
 - **Security gates in CI and before publishing.** `npm run test:security` attacks
@@ -25,6 +58,12 @@ All notable changes to this project will be documented in this file.
   unreviewed code execution in the bundle. A new workflow blocks pull requests
   that add dependencies with known high-severity flaws. See "Security checks" in
   the README.
+
+### Changed
+
+- **Bare dates are left out of embeddings**, as timestamps already were. Their
+  form changed between a parse and a reload, which re-embedded every dated note.
+  On the same vault, 177 notes are re-embedded once after upgrading.
 
 ### Removed
 

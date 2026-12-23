@@ -129,40 +129,39 @@ function matchesField(
     return typeof expected === "string" && node.path.startsWith(expected);
   }
 
-  // Map config field names to frontmatter keys
-  const frontmatterKey = resolveFieldName(key, config);
-  const actual = node.frontmatter[frontmatterKey];
+  const actual = lookupField(node, resolveFieldName(key, config));
+  if (actual === expected) return true;
 
-  // Nested/custom field addressed by dotted path, e.g. "opportunities.guid".
-  if (actual === undefined && key.includes(".")) {
-    const target = key.toLowerCase();
-    const values = flattenFrontmatter(node.frontmatter)
-      .filter((f) => f.key === target)
-      .map((f) => normalizeValue(f.value));
-    if (values.length === 0) return false;
+  // Compared as normalized text, the form the tool lists values in: YAML types
+  // an unquoted `priority: 3` or `tpid: 12345` as a number, and a caller cannot
+  // see which way the note was written.
+  const target = key.toLowerCase();
+  const values =
+    actual !== undefined
+      ? flattenFrontmatter({ [target]: actual }).filter((f) => f.key === target)
+      : // Nested/custom field addressed by dotted path, e.g. "opportunities.guid".
+        key.includes(".")
+        ? flattenFrontmatter(node.frontmatter).filter((f) => f.key === target)
+        : [];
+  if (values.length === 0) return false;
 
-    const wanted = Array.isArray(expected) ? expected : [expected];
-    return wanted.every(
-      (w) => typeof w !== "object" && values.includes(normalizeValue(String(w))),
-    );
-  }
+  const present = new Set(values.map((f) => normalizeValue(f.value)));
+  const wanted = Array.isArray(expected) ? expected : [expected];
+  return wanted.every(
+    (w) => w !== undefined && typeof w !== "object" && present.has(normalizeValue(String(w))),
+  );
+}
 
-  // If expected is a string and actual is an array, check inclusion
-  if (Array.isArray(actual) && typeof expected === "string") {
-    return actual.some(
-      (v) =>
-        typeof v === "string" &&
-        v.toLowerCase() === expected.toLowerCase(),
-    );
-  }
-
-  // String comparison (case-insensitive)
-  if (typeof actual === "string" && typeof expected === "string") {
-    return actual.toLowerCase() === expected.toLowerCase();
-  }
-
-  // Direct equality
-  return actual === expected;
+/**
+ * Read a top-level frontmatter field, exact key first, then ignoring case:
+ * query_frontmatter lists keys in lowercase, so `opportunityId` is offered to
+ * callers as `opportunityid` and has to resolve under that name.
+ */
+function lookupField(node: GraphNode, key: string): unknown {
+  if (Object.hasOwn(node.frontmatter, key)) return node.frontmatter[key];
+  const lowered = key.toLowerCase();
+  const match = Object.keys(node.frontmatter).find((k) => k.toLowerCase() === lowered);
+  return match === undefined ? undefined : node.frontmatter[match];
 }
 
 /**
@@ -208,8 +207,7 @@ function getFieldValue(
 ): unknown {
   if (field === "title") return node.title;
   if (field === "path") return node.path;
-  const fmKey = resolveFieldName(field, config);
-  return node.frontmatter[fmKey];
+  return lookupField(node, resolveFieldName(field, config));
 }
 
 /**

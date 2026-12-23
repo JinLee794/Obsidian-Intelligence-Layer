@@ -4,10 +4,17 @@
  * only performs the write and records it to _agent-log/.
  */
 
-import { writeFile, appendFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { OilConfig } from "./types.js";
 import { securePath, noteExists, detectLineEnding, normalizeLineEndings } from "./vault.js";
+import { bodyOffset } from "./frontmatter.js";
+import {
+  describeOccurrences,
+  findSections,
+  type NoteSection,
+  type SectionOccurrence,
+} from "./sections.js";
 
 // ─── Write Execution ──────────────────────────────────────────────────────────
 
@@ -32,6 +39,16 @@ export async function executeWrite(
 }
 
 /**
+ * Outcome of a write aimed at one section. Anything but `written` left the file
+ * untouched.
+ */
+export type SectionWriteResult =
+  | { status: "written" }
+  | { status: "missing" }
+  /** The heading repeats and the caller did not say which one it meant. */
+  | { status: "ambiguous"; occurrences: SectionOccurrence[] };
+
+/**
  * Append content under a specific heading section in a note.
  * If the heading doesn't exist, creates it at the end of the file.
  */
@@ -41,98 +58,76 @@ export async function appendToSection(
   heading: string,
   content: string,
   operation: "append" | "prepend" = "append",
-): Promise<void> {
-  const fullPath = securePath(vaultPath, path);
-  const { readFile: readFileFs } = await import("node:fs/promises");
-  const original = await readFileFs(fullPath, "utf-8");
-
-  // Work in LF, then restore the document's own convention so a CRLF note
-  // never ends up with mixed line endings (which breaks naive line parsers).
-  const eol = detectLineEnding(original);
-  const raw = normalizeLineEndings(original);
+  occurrence?: number,
+): Promise<SectionWriteResult> {
   const body = normalizeLineEndings(content);
-
-  const headingPattern = new RegExp(
-    `^(#{1,6})\\s+${escapeRegExp(heading)}\\s*$`,
-    "m",
-  );
-  const match = headingPattern.exec(raw);
-
-  let result: string;
-
-  if (match) {
-    const insertPos = match.index + match[0].length;
-
-    // A section ends at the NEXT HEADING OF ANY LEVEL, matching parseSections().
-    // Ending it at the next same-or-higher heading instead would append past a
-    // section's own sub-headings — so a write to "Agent Insights" would land
-    // outside what read_note_section() reports for "Agent Insights", and an
-    // agent verifying its own write would not find it. For an H1 title, whose
-    // siblings are all deeper, the content went to end-of-file entirely.
-    const rest = raw.slice(insertPos);
-    const nextMatch = /^#{1,6}\s+/m.exec(rest);
-    const sectionEnd = nextMatch ? insertPos + nextMatch.index : raw.length;
-
-    if (operation === "prepend") {
-      result =
-        raw.slice(0, insertPos) +
-        "\n" +
-        body +
-        "\n" +
-        raw.slice(insertPos);
-    } else {
-      // Append before the next heading (or at EOF)
-      const before = raw.slice(0, sectionEnd).trimEnd();
-      result = before + "\n" + body + "\n" + raw.slice(sectionEnd);
+  return editSection(vaultPath, path, heading, occurrence, (raw, section) => {
+    if (!section) {
+      // Asking for the third "Notes" in a note without any is a mistake, not a
+      // request to create the first.
+      if (occurrence !== undefined && occurrence !== 1) return null;
+      return raw.trimEnd() + "\n\n## " + heading + "\n\n" + body + "\n";
     }
-  } else {
-    // Heading doesn't exist — add at end of file
-    result = raw.trimEnd() + "\n\n## " + heading + "\n\n" + body + "\n";
-  }
-
-  await writeFile(fullPath, eol === "\r\n" ? result.replace(/\n/g, "\r\n") : result, "utf-8");
+    if (operation === "prepend") {
+      return raw.slice(0, section.bodyStart) + "\n" + body + "\n" + raw.slice(section.bodyStart);
+    }
+    return raw.slice(0, section.bodyEnd).trimEnd() + "\n" + body + "\n" + raw.slice(section.bodyEnd);
+  });
 }
 
 /**
  * Replace the body of one heading section, leaving the heading line and the
- * rest of the note untouched. Returns false if the heading does not exist.
- *
- * Section boundaries follow the same "next heading of any level" rule as
- * appendToSection and parseSections, so what is replaced is exactly what
- * read_note_section reports.
+ * rest of the note untouched.
  */
 export async function replaceSection(
   vaultPath: string,
   path: string,
   heading: string,
   content: string,
-): Promise<boolean> {
-  const fullPath = securePath(vaultPath, path);
-  const { readFile: readFileFs } = await import("node:fs/promises");
-  const original = await readFileFs(fullPath, "utf-8");
+  occurrence?: number,
+): Promise<SectionWriteResult> {
+  const body = normalizeLineEndings(content).trim();
+  return editSection(vaultPath, path, heading, occurrence, (raw, section) => {
+    if (!section) return null;
+    const tail = raw.slice(section.bodyEnd);
+    return raw.slice(0, section.bodyStart) + "\n\n" + body + (tail ? "\n\n" + tail : "\n");
+  });
+}
 
+/**
+ * Locate one section and rewrite the note around it.
+ *
+ * `edit` receives the note with LF endings and returns its new text, or null to
+ * leave it alone. Boundaries come from findSections, so what is written is
+ * exactly what read_note_section reports for the same heading and occurrence.
+ */
+async function editSection(
+  vaultPath: string,
+  path: string,
+  heading: string,
+  occurrence: number | undefined,
+  edit: (raw: string, section: NoteSection | undefined) => string | null,
+): Promise<SectionWriteResult> {
+  const fullPath = securePath(vaultPath, path);
+  const original = await readFile(fullPath, "utf-8");
+
+  // Work in LF, then restore the document's own convention so a CRLF note
+  // never ends up with mixed line endings (which breaks naive line parsers).
   const eol = detectLineEnding(original);
   const raw = normalizeLineEndings(original);
-  const body = normalizeLineEndings(content);
 
-  const headingPattern = new RegExp(
-    `^(#{1,6})\\s+${escapeRegExp(heading)}\\s*$`,
-    "m",
-  );
-  const match = headingPattern.exec(raw);
-  if (!match) return false;
+  const wanted = heading.trim();
+  const matches = findSections(raw, bodyOffset(raw)).filter((s) => s.heading === wanted);
+  if (matches.length > 1 && occurrence === undefined) {
+    return { status: "ambiguous", occurrences: describeOccurrences(raw, matches) };
+  }
+  const section = matches[(occurrence ?? 1) - 1];
+  if (!section && matches.length > 0) return { status: "missing" };
 
-  const insertPos = match.index + match[0].length;
-  const rest = raw.slice(insertPos);
-  const nextMatch = /^#{1,6}\s+/m.exec(rest);
-  const sectionEnd = nextMatch ? insertPos + nextMatch.index : raw.length;
-
-  const tail = raw.slice(sectionEnd);
-  const result =
-    raw.slice(0, insertPos) + "\n\n" + body.trim() + (tail ? "\n\n" + tail : "\n");
-
+  const result = edit(raw, section);
+  if (result === null) return { status: "missing" };
   await writeFile(fullPath, eol === "\r\n" ? result.replace(/\n/g, "\r\n") : result, "utf-8");
-  return true;
+  return { status: "written" };
 }
 
 // ─── Audit Logging ────────────────────────────────────────────────────────────
@@ -179,10 +174,4 @@ export async function logWrite(
   } else {
     await appendFile(fullPath, logEntry.join("\n"), "utf-8");
   }
-}
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

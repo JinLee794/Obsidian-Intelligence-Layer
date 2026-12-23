@@ -35,7 +35,9 @@ export default function parseFrontmatter(text: string): {
   if (hasLongBlankRun(frontmatterBlock(text))) {
     throw new Error("Frontmatter contains an unreasonably long blank run");
   }
-  const { data, content } = matter(text);
+  // Without an options argument, gray-matter keeps the full text of every note
+  // version it has ever parsed.
+  const { data, content } = matter(text, {});
   if (expandsBeyond(data, MAX_VALUES)) {
     throw new Error(`Frontmatter expands to more than ${MAX_VALUES} values`);
   }

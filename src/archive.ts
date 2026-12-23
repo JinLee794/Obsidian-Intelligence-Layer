@@ -832,7 +832,7 @@ async function writeBreadcrumbs(
     const more = list.length > BREADCRUMB_LINK_LIMIT ? ` and ${list.length - BREADCRUMB_LINK_LIMIT} more` : "";
     const line = `- ${stamp} — archived ${list.length} note${list.length === 1 ? "" : "s"}: ${links.join(", ")}${more}`;
     try {
-      await appendToSection(vaultPath, hub, BREADCRUMB_HEADING, line);
+      await appendToSection(vaultPath, hub, BREADCRUMB_HEADING, line, "append", 1);
       written.push(hub);
     } catch {
       // A breadcrumb is a courtesy; failing to leave one never fails the run.

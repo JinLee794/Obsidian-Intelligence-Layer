@@ -309,6 +309,91 @@ describe("write v2 — atomic_replace_section", () => {
   });
 });
 
+describe("section targeting — reads and writes agree", () => {
+  let server: MockMcpServer;
+  const notePath = "Customers/Targeting.md";
+  const onDisk = () => readFile(join(vaultRoot, notePath), "utf-8");
+
+  const setup = async (content: string): Promise<number> => {
+    await writeFile(join(vaultRoot, notePath), content, "utf-8");
+    server = new MockMcpServer();
+    const graph = new GraphIndex(vaultRoot);
+    await graph.build();
+    const cache = new SessionCache();
+    registerRetrieveTools(server as any, vaultRoot, graph, cache, config);
+    registerWriteTools(server as any, vaultRoot, graph, cache, config);
+    return (await server.callToolJson("get_note_metadata", { path: notePath })).mtime_ms;
+  };
+
+  const repeated = "# Day\n\n## Standup\n\n### Notes\n\nfirst\n\n## Review\n\n### Notes\n\nsecond\n";
+
+  // Reads returned the last duplicate and writes replaced the first, so editing
+  // what had just been read destroyed the other section and reported success.
+  it.each(["atomic_replace_section", "atomic_append"])(
+    "%s refuses a repeated heading, then writes only the chosen one",
+    async (tool) => {
+      const expected_mtime = await setup(repeated);
+      const args = { path: notePath, heading: "Notes", content: "edited", expected_mtime };
+
+      const refused = await server.callToolJson(tool, args);
+      expect(refused.error_code).toBe("CONFLICT");
+      expect(refused.occurrences).toEqual([
+        { occurrence: 1, under: "Standup", preview: "first" },
+        { occurrence: 2, under: "Review", preview: "second" },
+      ]);
+      expect(await onDisk()).toBe(repeated);
+
+      const written = await server.callToolJson(tool, { ...args, occurrence: 2 });
+      expect(written.status).toBe("executed");
+      const read = (occurrence: number) =>
+        server.callToolJson("read_note_section", { path: notePath, heading: "Notes", occurrence });
+      expect((await read(1)).content).toBe("first");
+      expect((await read(2)).content).toContain("edited");
+    },
+  );
+
+  it("says so when a section it reads is one of several", async () => {
+    await setup(repeated);
+    const read = await server.callToolJson("read_note_section", { path: notePath, heading: "Notes" });
+    expect(read).toMatchObject({ content: "first", occurrence: 1, occurrence_count: 2 });
+
+    const beyond = await server.callToolJson("read_note_section", {
+      path: notePath, heading: "Notes", occurrence: 3,
+    });
+    expect(beyond).toMatchObject({ error_code: "NOT_FOUND", occurrence_count: 2 });
+
+    const single = await server.callToolJson("read_note_section", { path: notePath, heading: "Review" });
+    expect(single).not.toHaveProperty("occurrence_count");
+  });
+
+  it("does not take a comment in a code block for a heading", async () => {
+    const expected_mtime = await setup(
+      "# Fence\n\n## Script\n\n```bash\n# install deps\nnpm ci\n```\n\nafter\n\n## Next\n\nend\n",
+    );
+    const read = await server.callToolJson("read_note_section", { path: notePath, heading: "Script" });
+    expect(read.content).toBe("```bash\n# install deps\nnpm ci\n```\n\nafter");
+
+    await server.callToolJson("atomic_append", {
+      path: notePath, heading: "Script", content: "appended", expected_mtime,
+    });
+    expect(await onDisk()).toContain("npm ci\n```\n\nafter\nappended\n## Next");
+  });
+
+  it("keeps later sections reachable after a fence that never closes", async () => {
+    await setup("# Stray\n\n## One\n\n```\nunclosed\n\n## Two\n\nstill here\n");
+    const read = await server.callToolJson("read_note_section", { path: notePath, heading: "Two" });
+    expect(read.content).toBe("still here");
+  });
+
+  it("does not write into frontmatter whose comment matches the heading", async () => {
+    const expected_mtime = await setup("---\n# Log\ntags: [x]\n---\n\n## Log\n\n- a\n");
+    await server.callToolJson("atomic_append", {
+      path: notePath, heading: "Log", content: "- b", expected_mtime,
+    });
+    expect(await onDisk()).toBe("---\n# Log\ntags: [x]\n---\n\n## Log\n\n- a\n- b\n");
+  });
+});
+
 describe("write/read integration", () => {
   it("uses get_note_metadata mtime_ms for a successful atomic update", async () => {
     const server = new MockMcpServer();

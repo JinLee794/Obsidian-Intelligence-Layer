@@ -6,6 +6,7 @@
 import type { GraphIndex } from "./graph.js";
 import type { SessionCache } from "./cache.js";
 import type { OilConfig, PrefetchIds } from "./types.js";
+import { scalarText } from "./frontmatter.js";
 import {
   readNote,
   parseTeam,
@@ -53,22 +54,12 @@ export async function extractPrefetchIds(
       typeof parsed.frontmatter.MSX === "object" && parsed.frontmatter.MSX !== null
         ? (parsed.frontmatter.MSX as Record<string, unknown>)
         : null;
-    const tpid =
-      typeof parsed.frontmatter.tpid === "string"
-        ? parsed.frontmatter.tpid
-        : typeof msxObj?.tpid === "string"
-          ? msxObj.tpid
-          : undefined;
+    const tpid = scalarText(parsed.frontmatter.tpid) ?? scalarText(msxObj?.tpid);
     const accountid =
-      typeof parsed.frontmatter.accountid === "string"
-        ? parsed.frontmatter.accountid
-        : typeof parsed.frontmatter.accountId === "string"
-          ? parsed.frontmatter.accountId
-          : typeof msxObj?.accountId === "string"
-            ? msxObj.accountId
-            : typeof msxObj?.accountid === "string"
-              ? msxObj.accountid
-              : undefined;
+      scalarText(parsed.frontmatter.accountid) ??
+      scalarText(parsed.frontmatter.accountId) ??
+      scalarText(msxObj?.accountId) ??
+      scalarText(msxObj?.accountid);
 
     // Read entities — prefers sub-notes, falls back to section parsing
     const opps = await readOpportunityNotes(vaultPath, config, customer);
