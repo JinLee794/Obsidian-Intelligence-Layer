@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.1] - 2026-12-23
+
+### Security
+
+- **Frontmatter parser hardening.** Frontmatter is now limited to data formats
+  (YAML and JSON). A block that names any other language is treated as
+  malformed. Upgrading is recommended for everyone.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added

@@ -13,7 +13,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { GraphIndex } from "../graph.js";
 import { DEFAULT_CONFIG } from "../config.js";
-import { cascadeSearch, invalidateSearchIndex } from "../search.js";import { listAllNotes } from "../vault.js";
+import { cascadeSearch, invalidateSearchIndex } from "../search.js";
+import { listAllNotes, readNote } from "../vault.js";
 
 let tempDir: string;
 let vaultRoot: string;
@@ -146,4 +147,31 @@ describe("dirty-vault robustness", () => {
     const { results: largeBodyResults } = await cascadeSearch(graph, "Escalation-marker", 5, undefined);
     expect(largeBodyResults.some((result) => result.path === "Daily Notes/2026-04-20 messy note.md")).toBe(true);
   });
+});
+
+describe("frontmatter formats", () => {
+  it.each(["---js", "---JS", "---javascript", "--- js", "\uFEFF---js"])(
+    "treats a %j block as malformed instead of evaluating it",
+    async (opening) => {
+      const dir = await mkdtemp(join(tmpdir(), "oil-frontmatter-format-"));
+      const probe = globalThis as { __oilEvaluated?: boolean };
+      try {
+        await writeFile(
+          join(dir, "Note.md"),
+          // The body differs per case: gray-matter caches by content and would
+          // answer a repeat without parsing it.
+          `${opening}\n{ title: (globalThis.__oilEvaluated = true) }\n---\n# ${JSON.stringify(opening)}\n`,
+          "utf-8",
+        );
+        const built = new GraphIndex(dir);
+        await built.build();
+        await readNote(dir, "Note.md").catch(() => undefined);
+        await built.updateNote("Note.md");
+        expect(probe.__oilEvaluated).toBeUndefined();
+      } finally {
+        delete probe.__oilEvaluated;
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

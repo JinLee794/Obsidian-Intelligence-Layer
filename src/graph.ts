@@ -8,7 +8,7 @@
 import { readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, basename, extname } from "node:path";
-import matter from "gray-matter";
+import matter from "./matter.js";
 import type {
   BrokenLink,
   GraphNode,
