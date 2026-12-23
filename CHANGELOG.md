@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+
+- **One note can no longer stall the server.** A 200 KB note of unclosed `[[`
+  links, blank lines in frontmatter, or a long gap in a list item each blocked
+  every call for more than 8 seconds. The slowest of these now takes about
+  2 seconds. Parsing gives identical results on a real 1,610-note vault.
+- **One note can no longer stop the index from being saved.** Frontmatter that
+  contains itself, or uses YAML aliases to expand without end, made the whole
+  index unsaveable, so every session rebuilt it. Frontmatter that expands to more
+  than 10,000 values is now treated as malformed.
+- **Updated bundled dependencies:** `zod` 4.6.7 and `fast-uri` 3.1.9. Development
+  tooling is updated too, including `vite`, `vitest` and `cross-spawn`. These
+  resolve all 22 open Dependabot alerts.
+
+### Added
+
+- **Security gates in CI and before publishing.** `npm run test:security` attacks
+  the built server with a hostile vault. `npm run check:code-safety` fails on any
+  unreviewed code execution in the bundle. A new workflow blocks pull requests
+  that add dependencies with known high-severity flaws. See "Security checks" in
+  the README.
+
+### Removed
+
+- Unused helpers, imports and parameters. `npm run lint` now rejects new ones.
+
 ## [0.10.1] - 2026-12-23
 
 ### Security

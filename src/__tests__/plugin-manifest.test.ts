@@ -32,10 +32,6 @@ async function readJson(path: string): Promise<Record<string, unknown>> {
   return JSON.parse(await readFile(resolve(REPO_ROOT, path), "utf-8"));
 }
 
-/** Compare text without letting a checkout's line-ending policy fail the test. */
-function normalize(text: string): string {
-  return text.replace(/\r\n/g, "\n");
-}
 
 const packageJson = await readJson("package.json");
 const pluginJson = await readJson("plugins/oil-vault-kit/plugin.json");

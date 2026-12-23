@@ -174,7 +174,7 @@ beforeEach(() => {
 describe("checkCustomerFreshness", () => {
   it("returns freshness for a well-populated customer", async () => {
     const freshness = await checkCustomerFreshness(
-      vaultRoot, graph, config, cache, "Contoso",
+      vaultRoot, config, cache, "Contoso",
     );
     expect(freshness.customer).toBe("Contoso");
     expect(freshness.path).toContain("Contoso");
@@ -186,7 +186,7 @@ describe("checkCustomerFreshness", () => {
 
   it("detects stale agent insights (>30 days old)", async () => {
     const freshness = await checkCustomerFreshness(
-      vaultRoot, graph, config, cache, "Contoso",
+      vaultRoot, config, cache, "Contoso",
     );
     expect(freshness.staleInsights.length).toBeGreaterThanOrEqual(1);
     expect(freshness.staleInsights[0].ageDays).toBeGreaterThan(30);
@@ -194,7 +194,7 @@ describe("checkCustomerFreshness", () => {
 
   it("reports opportunity completeness", async () => {
     const freshness = await checkCustomerFreshness(
-      vaultRoot, graph, config, cache, "Contoso",
+      vaultRoot, config, cache, "Contoso",
     );
     expect(freshness.opportunityCompleteness.total).toBe(2);
     expect(freshness.opportunityCompleteness.withGuid).toBe(1);
@@ -203,7 +203,7 @@ describe("checkCustomerFreshness", () => {
 
   it("returns empty data for missing customer", async () => {
     const freshness = await checkCustomerFreshness(
-      vaultRoot, graph, config, cache, "Nonexistent Corp",
+      vaultRoot, config, cache, "Nonexistent Corp",
     );
     expect(freshness.lastModified).toBeNull();
     expect(freshness.hasTeam).toBe(false);
@@ -212,7 +212,7 @@ describe("checkCustomerFreshness", () => {
 
   it("handles sparse customer file", async () => {
     const freshness = await checkCustomerFreshness(
-      vaultRoot, graph, config, cache, "Fabrikam",
+      vaultRoot, config, cache, "Fabrikam",
     );
     expect(freshness.customer).toBe("Fabrikam");
     expect(freshness.hasTeam).toBe(false);

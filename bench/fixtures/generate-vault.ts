@@ -52,12 +52,6 @@ const PERSON_NAMES = [
 
 const ROLES = ["CSA", "CSAM", "Specialist", "Principal", "Manager", "Director"];
 
-const TAGS = [
-  "customer", "enterprise", "smb", "meeting", "person", "project",
-  "weekly", "daily", "risk", "escalation", "migration", "ai", "copilot",
-  "onboarding", "review", "planning", "retrospective",
-];
-
 const TOPICS = [
   "Azure Migration", "Data Platform Modernization", "AI Copilot Pilot",
   "Security Posture Review", "Cost Optimization", "DevOps Maturity",

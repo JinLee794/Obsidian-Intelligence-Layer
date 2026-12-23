@@ -9,7 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { GraphIndex } from "../graph.js";
 import type { SessionCache } from "../cache.js";
-import type { OilConfig, NoteRef } from "../types.js";
+import type { OilConfig } from "../types.js";
 import {
   errorCodeFromUnknown,
   errorResponse,
@@ -111,35 +111,6 @@ function semanticNotice(
     semantic_status:
       "Meaning-based search is still indexing this vault; keyword results only for now.",
   };
-}
-
-function buildSnippet(content: string, query: string): string {
-  const compact = content.replace(/\s+/g, " ").trim();
-  if (!compact) return "";
-  const terms = query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((term) => term.length >= 2);
-
-  const lower = compact.toLowerCase();
-  let firstIdx = -1;
-  for (const term of terms) {
-    const idx = lower.indexOf(term);
-    if (idx >= 0) {
-      firstIdx = idx;
-      break;
-    }
-  }
-
-  if (firstIdx < 0) {
-    return compact.slice(0, 220);
-  }
-
-  const start = Math.max(0, firstIdx - 80);
-  const end = Math.min(compact.length, firstIdx + 140);
-  const prefix = start > 0 ? "..." : "";
-  const suffix = end < compact.length ? "..." : "";
-  return `${prefix}${compact.slice(start, end)}${suffix}`;
 }
 
 /**

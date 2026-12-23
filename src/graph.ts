@@ -8,7 +8,7 @@
 import { readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, basename, extname } from "node:path";
-import matter from "./matter.js";
+import parseFrontmatter from "./matter.js";
 import type {
   BrokenLink,
   GraphNode,
@@ -17,7 +17,7 @@ import type {
   RelatedNoteRef,
   TagCount,
 } from "./types.js";
-import { listAllNotes, extractWikilinks, normalizeWikilinkTarget, isAllowedFile, normalizeLineEndings } from "./vault.js";
+import { listAllNotes, extractWikilinks, normalizeWikilinkTarget, normalizeLineEndings } from "./vault.js";
 import { findConflictCopies, removeFiles, sameMtime, sweepStaleTemps } from "./sidecar-sync.js";
 
 /** Extensions a wikilink may carry and still target an indexed note. */
@@ -359,14 +359,6 @@ export class GraphIndex {
   }
 
   /**
-   * Parse a single note and add it to the index.
-   */
-  private async indexNote(notePath: string): Promise<void> {
-    const parsed = await this.readNote(notePath);
-    if (parsed) this.applyNote(parsed);
-  }
-
-  /**
    * Read and parse a note without touching the index.
    *
    * Split from the mutation half so many notes can be read at once: vault IO is
@@ -383,7 +375,7 @@ export class GraphIndex {
       ]);
       // Normalize CRLF up front — heading/tag regexes below use `.` and `$`,
       // neither of which tolerates a trailing "\r".
-      const { data: frontmatter, content } = matter(normalizeLineEndings(raw));
+      const { data: frontmatter, content } = parseFrontmatter(normalizeLineEndings(raw));
 
       return {
         path: notePath,

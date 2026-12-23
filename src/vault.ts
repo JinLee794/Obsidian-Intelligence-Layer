@@ -6,7 +6,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join, relative, resolve, extname, basename, dirname, isAbsolute } from "node:path";
-import matter from "./matter.js";
+import parseFrontmatter from "./matter.js";
 import type {
   NoteFrontmatter,
   NoteRef,
@@ -148,7 +148,7 @@ export async function readNote(
 export function parseNote(notePath: string, raw: string): ParsedNote {
   // Normalize line endings before anything else — every downstream parser
   // splits on "\n" and uses `.`-based regexes that cannot match "\r".
-  const { data: frontmatter, content: rawContent } = matter(normalizeLineEndings(raw));
+  const { data: frontmatter, content: rawContent } = parseFrontmatter(normalizeLineEndings(raw));
   const content = normalizeLineEndings(rawContent);
   const title = extractTitle(notePath, content);
   const sections = parseSections(content);
@@ -219,7 +219,8 @@ export function normalizeWikilinkTarget(raw: string): string {
  */
 export function extractWikilinks(content: string): string[] {
   const links: string[] = [];
-  const regex = /\[\[([^\]|#]+)(?:[|#][^\]]*)?]]/g;
+  // Bounded so a run of unclosed "[[" costs linear time. No file name is longer.
+  const regex = /\[\[([^\]|#]{1,500})(?:[|#][^\]]{0,500})?]]/g;
   let match;
   while ((match = regex.exec(content)) !== null) {
     const target = normalizeWikilinkTarget(match[1]);
@@ -319,6 +320,17 @@ export async function noteExists(
 // ─── Section & Entity Parsing ─────────────────────────────────────────────────
 
 /**
+ * The name a list item leads with, up to the first parenthesis or backtick, or
+ * undefined when the line is not a list item.
+ */
+function listItemName(line: string): string | undefined {
+  const item = /^[-*]\s+(?:\[.\]\s+)?(.+)$/.exec(line)?.[1];
+  if (item === undefined) return undefined;
+  const end = item.slice(1).search(/[(`]/);
+  return (end === -1 ? item : item.slice(0, end + 1)).trim();
+}
+
+/**
  * Parse opportunity references from the ## Opportunities section.
  * Looks for lines with name and optional GUID patterns.
  */
@@ -332,11 +344,11 @@ export function parseOpportunities(section: string): OpportunityRef[] {
       /(?:opportunityid:\s*)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
     );
     // Extract name from markdown list item or line start
-    const nameMatch = line.match(/^[-*]\s+(?:\[.\]\s+)?(.+?)(?:\s*[\(`]|$)/);
+    const name = listItemName(line);
 
-    if (nameMatch) {
+    if (name) {
       opps.push({
-        name: nameMatch[1].trim(),
+        name,
         guid: guidMatch?.[1],
       });
     } else if (guidMatch) {
@@ -363,12 +375,12 @@ export function parseMilestones(section: string): MilestoneRef[] {
       /(?:milestoneid:\s*)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
     );
     const numberMatch = line.match(/(?:milestone\s*#?\s*|MS-?)(\d+)/i);
-    const nameMatch = line.match(/^[-*]\s+(?:\[.\]\s+)?(.+?)(?:\s*[\(`]|$)/);
+    const name = listItemName(line);
 
-    if (nameMatch || idMatch || numberMatch) {
+    if (name || idMatch || numberMatch) {
       milestones.push({
-        name: nameMatch
-          ? nameMatch[1].trim()
+        name: name
+          ? name
           : line.replace(/[-*]\s+/, "").trim(),
         id: idMatch?.[1],
         number: numberMatch?.[1],
@@ -419,10 +431,11 @@ export function parseTeam(section: string): TeamMember[] {
         rest = entry.slice(sepIdx + 1).trim();
       } else {
         // Only treat a parenthetical as the role when it closes at end of line.
-        const trailingParen = entry.match(/^(.+?)\s*\(([^()]*)\)$/);
-        if (trailingParen) {
-          name = trailingParen[1].trim();
-          rest = trailingParen[2].trim();
+        const open = entry.endsWith(")") ? entry.lastIndexOf("(") : -1;
+        const inner = entry.slice(open + 1, -1);
+        if (open > 0 && !inner.includes(")")) {
+          name = entry.slice(0, open).trim();
+          rest = inner.trim();
         } else {
           name = entry;
           rest = "";
@@ -493,7 +506,7 @@ export function parseActionItems(
     const text = match[2].trim();
 
     // Try to extract assignee from patterns like "@name" or "[[Name]]"
-    const assigneeWiki = text.match(/\[\[([^\]]+)\]\]/);
+    const assigneeWiki = text.match(/\[\[([^\]]{1,500})\]\]/);
     const assigneeAt = text.match(/@(\w+)/);
 
     items.push({

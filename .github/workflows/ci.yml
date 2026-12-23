@@ -36,7 +36,8 @@ jobs:
 
       - run: npm ci
 
-      - name: Type check
+      # Also fails on unused code: a helper nobody calls is a helper nobody fixes.
+      - name: Type check & unused code
         run: npm run lint
 
       - name: Unit & integration tests
@@ -44,6 +45,16 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      # The bundle carries every dependency, so this reads what actually ships
+      # and fails on any code-executing call that has not been reviewed.
+      - name: Code-safety inventory
+        run: npm run check:code-safety
+
+      # Attacks the built server with a hostile vault: code in notes, paths that
+      # leave the vault, and notes built to break or stall the index.
+      - name: Security contract (spawned process)
+        run: npm run test:security
 
       # Guards the handshake budget against the built artifact over real stdio.
       # Kept separate from `npm test` so a failure here names the regression as
