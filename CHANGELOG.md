@@ -9,6 +9,8 @@ All notable changes to this project will be documented in this file.
 - **Frontmatter parser hardening.** Frontmatter is now limited to data formats
   (YAML and JSON). A block that names any other language is treated as
   malformed. Upgrading is recommended for everyone.
+- **The Copilot plugin now installs 0.10.1.** It was pinned to 0.9.5. Update the
+  plugin to pick this up.
 
 ## [0.10.0] - 2026-12-04
 

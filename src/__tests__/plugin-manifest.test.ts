@@ -121,6 +121,15 @@ describe("plugin MCP configuration", () => {
     expect(changelog).toContain(`## [${PINNED_VERSION}]`);
   });
 
+  it("does not pin a version with a known security flaw", () => {
+    // The pin is moved by hand and trails releases, so a security release does
+    // not reach plugin users until it moves. Raise this with every one.
+    const oldestSafe = [0, 10, 1];
+    const pinned = PINNED_VERSION.split(".").map(Number);
+    const difference = pinned.map((part, i) => part - oldestSafe[i]).find((d) => d !== 0) ?? 0;
+    expect(difference).toBeGreaterThanOrEqual(0);
+  });
+
   it("does not pin a prerelease", () => {
     // Prerelease tags are the ones that get force-moved or deleted once the real
     // release lands — `v0.7.0-beta.1` was deleted from the remote while the
